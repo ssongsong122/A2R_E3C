@@ -1,0 +1,38 @@
+# ============================================================
+# A2R 最终版本（E3c）白名单归档策略
+# 默认忽略根目录下的全部历史版本、旧实验、压缩包与临时缓存，
+# 仅将最终版本代码、文档、流程图与基础配置纳入 Git 管理。
+# （被忽略的文件仍安全保留在本地磁盘，不会被删除）
+# ============================================================
+/*
+
+# 保留 .gitignore 自身
+!/.gitignore
+
+# 1. 最终版核心代码与 LOBO 审计（E3c Pure Cis 主线）
+!/experiments_E3_pure_cis/
+
+# 2. 最终版文档与流程图集
+!/A2R_peak_gene优化冻结存档_20261128.md
+!/A2R_E3c_源码逐条拆解与核对手册.md
+!/A2R_E3c_模型架构与流程图集_优化版.pdf
+!/A2R_E3c_流程图集/
+
+# 3. 环境与项目基础配置
+!/environment-a2r.yml
+!/.env.example
+!/AGENTS.md
+
+# 4. 始终排除 Python/IDE/系统临时缓存与敏感文件（对白名单目录内同样生效）
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ipynb_checkpoints/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+.env
+*.tmp
+*.log
