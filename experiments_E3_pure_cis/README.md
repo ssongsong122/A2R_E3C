@@ -95,7 +95,7 @@ python run_lobo_validation.py --background --folds all \
 
 ## 五、修复后 1 折先导可审计验证命令（2026-12-04 新增）
 
-以下四条命令用于独立生成可审计的新 `run_id` 目录（自动导出逐轮 `train_eval/val` 曲线、三模型 `best/final` 权重、压缩预测 `.npz`、全边 `.csv.gz` 与均值基线）：
+以下四条命令用于独立生成可审计的新 `run_id` 目录（自动导出逐轮 `train_eval/val` 曲线、三模型 `best/final` 权重、压缩预测 `.npz`、全边 `.csv.gz` 与均值基线）；加上 `--host-cache-dir` 后，同数据源的后续启动可直接秒级复用宿主预处理矩阵：
 
 ```bash
 # 1) Fold 0 (AK01) + leave_one_val_batch 验证 + scvi_normalized 完整审计导出
@@ -103,26 +103,30 @@ python run_lobo_validation.py --folds 0 --val-mode leave_one_val_batch --export-
   --baseline-dir /cloud/cloud-ssd1/A2R/A2R_peak_gene/baseline_consensus \
   --atac /cloud/cloud-ssd1/data/atac_consensus_peakvi.h5ad \
   --output-root runs/LOBO_audit_pilot_scvi \
-  --snap-cache-dir /cloud/cloud-ssd1/A2R/experiments_E_peak_boost/shared_snap_cache_consensus_v2
+  --snap-cache-dir /cloud/cloud-ssd1/A2R/experiments_E_peak_boost/shared_snap_cache_consensus_v2 \
+  --host-cache-dir /cloud/cloud-ssd1/A2R/experiments_E_peak_boost/shared_host_cache_consensus
 
 # 2) 同划分下剥离 scVI 的原始 layers/counts (逐细胞 CP10K + log1p) 对照
 python run_lobo_validation.py --folds 0 --val-mode leave_one_val_batch --rna-source counts --export-audit-artifacts \
   --baseline-dir /cloud/cloud-ssd1/A2R/A2R_peak_gene/baseline_consensus \
   --atac /cloud/cloud-ssd1/data/atac_consensus_peakvi.h5ad \
   --output-root runs/LOBO_audit_pilot_raw_counts \
-  --snap-cache-dir /cloud/cloud-ssd1/A2R/experiments_E_peak_boost/shared_snap_cache_consensus_v2
+  --snap-cache-dir /cloud/cloud-ssd1/A2R/experiments_E_peak_boost/shared_snap_cache_consensus_v2 \
+  --host-cache-dir /cloud/cloud-ssd1/A2R/experiments_E_peak_boost/shared_host_cache_consensus
 
 # 3) 同批次留出新细胞对照 (within_batch_new_cells)
 python run_lobo_validation.py --split-scheme within_batch_new_cells --export-audit-artifacts \
   --baseline-dir /cloud/cloud-ssd1/A2R/A2R_peak_gene/baseline_consensus \
   --atac /cloud/cloud-ssd1/data/atac_consensus_peakvi.h5ad \
   --output-root runs/LOBO_audit_pilot_within_batch \
-  --snap-cache-dir /cloud/cloud-ssd1/A2R/experiments_E_peak_boost/shared_snap_cache_consensus_v2
+  --snap-cache-dir /cloud/cloud-ssd1/A2R/experiments_E_peak_boost/shared_snap_cache_consensus_v2 \
+  --host-cache-dir /cloud/cloud-ssd1/A2R/experiments_E_peak_boost/shared_host_cache_consensus
 
 # 4) 训练集批内配对打乱负对照 (shuffle-train-pairing within_batch)
 python run_lobo_validation.py --folds 0 --val-mode leave_one_val_batch --shuffle-train-pairing within_batch --export-audit-artifacts \
   --baseline-dir /cloud/cloud-ssd1/A2R/A2R_peak_gene/baseline_consensus \
   --atac /cloud/cloud-ssd1/data/atac_consensus_peakvi.h5ad \
   --output-root runs/LOBO_audit_pilot_shuffle_wb \
-  --snap-cache-dir /cloud/cloud-ssd1/A2R/experiments_E_peak_boost/shared_snap_cache_consensus_v2
+  --snap-cache-dir /cloud/cloud-ssd1/A2R/experiments_E_peak_boost/shared_snap_cache_consensus_v2 \
+  --host-cache-dir /cloud/cloud-ssd1/A2R/experiments_E_peak_boost/shared_host_cache_consensus
 ```

@@ -30,12 +30,15 @@ import sys
 import tarfile
 import time
 from typing import Any, Callable, Optional
+import uuid
 
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from scipy import sparse
+from scipy.stats import rankdata
 
 SUITE_ROOT = Path(__file__).resolve().parent
 if str(SUITE_ROOT) not in sys.path:
@@ -614,7 +617,13 @@ def build_train_shuffle_permutation(
     return perm
 
 
-def compute_detailed_gene_split_metrics(y_true: np.ndarray, y_pred: np.ndarray, genes: list[str]) -> tuple[pd.DataFrame, dict[str, Any]]:
+def compute_detailed_gene_split_metrics(
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    genes: list[str],
+    *,
+    compute_spearman: bool = True,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
     """逐基因与逐细胞计算同口径可比指标（C01/C04）；常数预测的 Pearson/Spearman 严格置 NaN 并标记。"""
     yt = np.asarray(y_true, dtype=np.float64)
     yp = np.asarray(y_pred, dtype=np.float64)
@@ -644,15 +653,19 @@ def compute_detailed_gene_split_metrics(y_true: np.ndarray, y_pred: np.ndarray, 
         return out
 
     gene_pearson = _safe_pearson_cols(yt, yp)
-    rt = pd.DataFrame(yt).rank(axis=0, method="average").to_numpy(dtype=np.float64)
-    rp = pd.DataFrame(yp).rank(axis=0, method="average").to_numpy(dtype=np.float64)
-    gene_spearman = _safe_pearson_cols(rt, rp)
     # 显式强制将方差 <= 1e-12 的常数预测或常数真值相关系数置 NaN
     const_pred = pred_var <= 1e-12
     const_true = true_var <= 1e-12
     invalid_gene = const_pred | const_true
     gene_pearson[invalid_gene] = np.nan
-    gene_spearman[invalid_gene] = np.nan
+
+    if compute_spearman:
+        rt = rankdata(yt, axis=0, method="average")
+        rp = rankdata(yp, axis=0, method="average")
+        gene_spearman = _safe_pearson_cols(rt, rp)
+        gene_spearman[invalid_gene] = np.nan
+    else:
+        gene_spearman = np.full(n_genes, np.nan, dtype=np.float64)
 
     statuses = np.where(const_pred, "constant_prediction", np.where(const_true, "constant_true", "ok"))
     gene_df = pd.DataFrame({
@@ -1026,6 +1039,187 @@ def package_lightweight_results(run_dir: Path, out_tar_gz: Optional[Path] = None
     return tar_path
 
 
+def build_host_cache_key(
+    *,
+    artifact_id: str,
+    cand_sha256: str,
+    atac_size: int,
+    atac_mtime_ns: int,
+    atac_raw_counts_source: str,
+    global_embed_key: str,
+    rna_size: int,
+    rna_mtime_ns: int,
+    rna_source_used: str,
+    effective_rna_mode: str,
+    rna_target_scale: float,
+    rna_target_clip_max: float,
+    batch_key: Optional[str],
+    batch_source: str,
+    n_cells: int,
+    n_genes: int,
+    n_local_peaks: int,
+) -> tuple[str, dict[str, Any]]:
+    """生成用于校验宿主预处理缓存（host_cache）兼容性的确定性哈希与元信息字典。"""
+    payload = {
+        "format_version": "lobo_host_cache_v1",
+        "artifact_id": str(artifact_id),
+        "cand_sha256": str(cand_sha256),
+        "atac_size": int(atac_size),
+        "atac_mtime_ns": int(atac_mtime_ns),
+        "atac_raw_counts_source": str(atac_raw_counts_source),
+        "global_embed_key": str(global_embed_key),
+        "rna_size": int(rna_size),
+        "rna_mtime_ns": int(rna_mtime_ns),
+        "rna_source_used": str(rna_source_used),
+        "effective_rna_mode": str(effective_rna_mode),
+        "rna_target_scale": float(rna_target_scale),
+        "rna_target_clip_max": float(rna_target_clip_max),
+        "batch_key": None if batch_key is None else str(batch_key),
+        "batch_source": str(batch_source),
+        "n_cells": int(n_cells),
+        "n_genes": int(n_genes),
+        "n_local_peaks": int(n_local_peaks),
+    }
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+    return digest, payload
+
+
+def save_host_cache(
+    cache_dir: Path,
+    cache_hash: str,
+    key_payload: dict[str, Any],
+    *,
+    raw_csr: sparse.csr_matrix,
+    peakvi_all: np.ndarray,
+    target_all: np.ndarray,
+    raw_rna_genes_all: Optional[np.ndarray],
+    target_audit: dict[str, Any],
+    batch_info: dict[str, Any],
+    rna_target_mode_used: str,
+    has_raw_counts_layer: bool,
+) -> Path:
+    """将预处理好的宿主矩阵（未压缩 npz + json 元数据）原子写入缓存目录。"""
+    cache_dir = Path(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    stem = f"host_{cache_hash[:24]}"
+    npz_path = cache_dir / f"{stem}.npz"
+    meta_path = cache_dir / f"{stem}.json"
+
+    csr = raw_csr.tocsr()
+    # 注意：临时文件名必须以 .npz 结尾，否则 np.savez 会自动附加 .npz 后缀导致 replace 找不到文件
+    tmp_npz = cache_dir / f".tmp_{stem}_{uuid.uuid4().hex}.npz"
+    arrays: dict[str, Any] = {
+        "csr_data": np.asarray(csr.data, dtype=np.float32),
+        "csr_indices": np.asarray(csr.indices, dtype=np.int32),
+        "csr_indptr": np.asarray(csr.indptr, dtype=np.int64),
+        "csr_shape": np.asarray(csr.shape, dtype=np.int64),
+        "peakvi_all": np.asarray(peakvi_all, dtype=np.float32),
+        "target_all": np.asarray(target_all, dtype=np.float32),
+        "batch_labels": np.asarray([str(x) for x in batch_info["labels"]], dtype=str),
+        "has_raw_rna_genes": np.asarray([raw_rna_genes_all is not None], dtype=bool),
+    }
+    if raw_rna_genes_all is not None:
+        arrays["raw_rna_genes_all"] = np.asarray(raw_rna_genes_all, dtype=np.float32)
+
+    try:
+        np.savez(tmp_npz, **arrays)
+        tmp_npz.replace(npz_path)
+        meta_doc = {
+            "cache_key_hash": cache_hash,
+            "key_payload": sanitize_for_json(key_payload),
+            "target_audit": sanitize_for_json(target_audit),
+            "rna_target_mode_used": str(rna_target_mode_used),
+            "has_raw_counts_layer": bool(has_raw_counts_layer),
+            "batch_meta": {
+                "batch_key": batch_info["batch_key"],
+                "source_used": batch_info["source_used"],
+                "batches": list(batch_info["batches"]),
+                "counts": dict(batch_info["counts"]),
+            },
+        }
+        save_json_safe(meta_doc, meta_path)
+    finally:
+        if tmp_npz.exists():
+            tmp_npz.unlink(missing_ok=True)
+    return npz_path
+
+
+def load_host_cache(
+    cache_dir: Path,
+    cache_hash: str,
+    *,
+    expected_n_cells: int,
+    expected_n_genes: int,
+    expected_n_local_peaks: int,
+) -> Optional[dict[str, Any]]:
+    """读取并严格校验宿主缓存；若缺失、损坏或不匹配则返回 None。"""
+    cache_dir = Path(cache_dir)
+    stem = f"host_{cache_hash[:24]}"
+    npz_path = cache_dir / f"{stem}.npz"
+    meta_path = cache_dir / f"{stem}.json"
+    if not (npz_path.is_file() and meta_path.is_file()):
+        return None
+    try:
+        meta_doc = json.loads(meta_path.read_text(encoding="utf-8"))
+        if meta_doc.get("cache_key_hash") != cache_hash:
+            return None
+        with np.load(npz_path, allow_pickle=False) as zf:
+            shape = tuple(int(x) for x in zf["csr_shape"])
+            if shape != (int(expected_n_cells), int(expected_n_local_peaks)):
+                return None
+            raw_csr = sparse.csr_matrix(
+                (zf["csr_data"], zf["csr_indices"], zf["csr_indptr"]),
+                shape=shape,
+                dtype=np.float32,
+            )
+            peakvi_all = np.ascontiguousarray(zf["peakvi_all"], dtype=np.float32)
+            target_all = np.ascontiguousarray(zf["target_all"], dtype=np.float32)
+            if peakvi_all.shape[0] != expected_n_cells or target_all.shape != (expected_n_cells, expected_n_genes):
+                return None
+            has_raw_genes = bool(zf["has_raw_rna_genes"][0]) if "has_raw_rna_genes" in zf else False
+            raw_rna_genes_all = (
+                np.ascontiguousarray(zf["raw_rna_genes_all"], dtype=np.float32)
+                if (has_raw_genes and "raw_rna_genes_all" in zf)
+                else None
+            )
+            if raw_rna_genes_all is not None and raw_rna_genes_all.shape != (expected_n_cells, expected_n_genes):
+                return None
+            labels = np.asarray(zf["batch_labels"], dtype=object)
+            if len(labels) != expected_n_cells:
+                return None
+        bmeta = meta_doc["batch_meta"]
+        batch_info = {
+            "batch_key": bmeta["batch_key"],
+            "source_used": bmeta["source_used"],
+            "batches": list(bmeta["batches"]),
+            "counts": dict(bmeta["counts"]),
+            "labels": labels,
+        }
+        return {
+            "raw_csr": raw_csr,
+            "peakvi_all": peakvi_all,
+            "target_all": target_all,
+            "raw_rna_genes_all": raw_rna_genes_all,
+            "target_audit": meta_doc["target_audit"],
+            "rna_target_mode_used": meta_doc["rna_target_mode_used"],
+            "has_raw_counts_layer": bool(meta_doc["has_raw_counts_layer"]),
+            "batch_info": batch_info,
+        }
+    except Exception:
+        return None
+
+
+def _snapshot_state_dict_cpu(model) -> dict[str, Any]:
+    """将模型参数复制到 CPU 内存（避免选模期间每轮写 77MB 临时 .pt 磁盘）。"""
+    return {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+
+
+def _restore_state_dict(model, state_cpu: dict[str, Any], device) -> None:
+    """将 CPU 内存中的最佳参数字典恢复到模型并切换为 eval 模式。"""
+    model.load_state_dict({k: v.to(device) for k, v in state_cpu.items()}, strict=True)
+    model.eval()
+
+
 class LoboSharedHostData:
     """一次性加载全量稀疏 ATAC / PeakVI / 干净 RNA target 到 CPU 内存，并复用静态拓扑缓冲。"""
 
@@ -1044,6 +1238,7 @@ class LoboSharedHostData:
         rna_target_scale: float = 1e4,
         rna_target_clip_max: float = 10.0,
         probe_raw_counts_layer: bool = False,
+        host_cache_dir: Optional[Path] = None,
     ):
         require_runtime_dependencies()
         self.baseline_dir = Path(baseline_dir)
@@ -1052,6 +1247,8 @@ class LoboSharedHostData:
         self.device = torch.device(device)
         self.rna_target_scale = float(rna_target_scale)
         self.rna_target_clip_max = float(rna_target_clip_max)
+        self.host_cache_dir = Path(host_cache_dir) if host_cache_dir is not None else None
+        self.raw_rna_genes_all: Optional[np.ndarray] = None
 
         t0 = time.perf_counter()
         ckpt_path = self.baseline_dir / "model_for_attribution.pt"
@@ -1120,43 +1317,124 @@ class LoboSharedHostData:
             cols = np.asarray(self.metadata["union_peak_original_idx"], dtype=np.int64)
             assert list(self.atac_raw.var.index[cols]) == self.local_peak_names
 
-            self.batch_info = resolve_batch_labels(
-                self.rna_file.obs, self.atac_raw.obs, self.cells,
-                batch_key=batch_key, batch_source=batch_source,
-            )
-            print(
-                f"[LOBO Host] 批次列={self.batch_info['batch_key']!r} ({self.batch_info['source_used']}), "
-                f"RNA来源={self.rna_source_used!r}, 共 {len(self.batch_info['batches'])} 批: {self.batch_info['counts']}",
-                flush=True,
-            )
-
-            self.raw_csr = ce3.load_selected_csr(self.atac_raw, rows, cols)
-            self.peakvi_all = ce3.load_obsm_aligned(self.atac_path, global_embed_key, self.cells)
-
-            # prepare_clean_rna_target 的每个细胞缩放/log1p/clip 均严格逐细胞独立完成；
-            # 此处仅提取 target_all，mean/std 会在每折 FoldDatasetView 中严格按 fold_train_idx 重算。
-            self.target_all, _, _, self.target_audit = ce3.prepare_clean_rna_target(
-                self.rna_file,
-                self.cells,
-                self.genes,
-                np.arange(len(self.cells), dtype=np.int64),
-                mode=effective_rna_mode,
-                scale=self.rna_target_scale,
-                clip_max=self.rna_target_clip_max,
-            )
-            self.rna_target_mode_used = str(self.target_audit.get("selected_mode", effective_rna_mode))
             if self.rna_source_used == "counts":
-                self.has_raw_counts_layer = True
-            elif probe_raw_counts_layer:
-                with h5py.File(self.rna_path, "r") as hf:
-                    self.has_raw_counts_layer = bool("layers" in hf and "counts" in hf["layers"])
+                detected_raw_counts = True
             else:
-                self.has_raw_counts_layer = False
-            print(
-                f"[LOBO Host] 共享宿主数据加载完成 ({time.perf_counter() - t0:.1f}s) | "
-                f"rna_target_mode={self.rna_target_mode_used} | has_raw_counts={self.has_raw_counts_layer}",
-                flush=True,
-            )
+                with h5py.File(self.rna_path, "r") as hf:
+                    detected_raw_counts = bool("layers" in hf and "counts" in hf["layers"])
+
+            cache_hash = None
+            cache_payload = None
+            cached = None
+            if self.host_cache_dir is not None:
+                atac_stat = self.atac_path.resolve().stat()
+                rna_stat = self.rna_path.resolve().stat()
+                cache_hash, cache_payload = build_host_cache_key(
+                    artifact_id=str(self.metadata["artifact_id"]),
+                    cand_sha256=str(self.cand_sha256),
+                    atac_size=atac_stat.st_size,
+                    atac_mtime_ns=atac_stat.st_mtime_ns,
+                    atac_raw_counts_source=str(self.metadata["atac_raw_counts_source"]),
+                    global_embed_key=str(global_embed_key),
+                    rna_size=rna_stat.st_size,
+                    rna_mtime_ns=rna_stat.st_mtime_ns,
+                    rna_source_used=self.rna_source_used,
+                    effective_rna_mode=effective_rna_mode,
+                    rna_target_scale=self.rna_target_scale,
+                    rna_target_clip_max=self.rna_target_clip_max,
+                    batch_key=batch_key,
+                    batch_source=batch_source,
+                    n_cells=len(self.cells),
+                    n_genes=self.n_genes,
+                    n_local_peaks=self.n_local_peaks,
+                )
+                cached = load_host_cache(
+                    self.host_cache_dir,
+                    cache_hash,
+                    expected_n_cells=len(self.cells),
+                    expected_n_genes=self.n_genes,
+                    expected_n_local_peaks=self.n_local_peaks,
+                )
+
+            if cached is not None:
+                self.batch_info = cached["batch_info"]
+                self.raw_csr = cached["raw_csr"]
+                self.peakvi_all = cached["peakvi_all"]
+                self.target_all = cached["target_all"]
+                self.raw_rna_genes_all = cached["raw_rna_genes_all"]
+                self.target_audit = cached["target_audit"]
+                self.rna_target_mode_used = cached["rna_target_mode_used"]
+                self.has_raw_counts_layer = bool(cached["has_raw_counts_layer"]) if (self.rna_source_used == "counts" or probe_raw_counts_layer) else False
+                print(
+                    f"[LOBO Host] 命中宿主缓存 host_{cache_hash[:12]} ({time.perf_counter() - t0:.1f}s) | "
+                    f"批次列={self.batch_info['batch_key']!r} | RNA来源={self.rna_source_used!r} | "
+                    f"rna_target_mode={self.rna_target_mode_used} | has_raw_counts={self.has_raw_counts_layer}",
+                    flush=True,
+                )
+            else:
+                self.batch_info = resolve_batch_labels(
+                    self.rna_file.obs, self.atac_raw.obs, self.cells,
+                    batch_key=batch_key, batch_source=batch_source,
+                )
+                print(
+                    f"[LOBO Host] 批次列={self.batch_info['batch_key']!r} ({self.batch_info['source_used']}), "
+                    f"RNA来源={self.rna_source_used!r}, 共 {len(self.batch_info['batches'])} 批: {self.batch_info['counts']}",
+                    flush=True,
+                )
+
+                self.raw_csr = ce3.load_selected_csr(self.atac_raw, rows, cols)
+                self.peakvi_all = ce3.load_obsm_aligned(self.atac_path, global_embed_key, self.cells)
+
+                # prepare_clean_rna_target 的每个细胞缩放/log1p/clip 均严格逐细胞独立完成；
+                # 此处仅提取 target_all（非 counts 模式同时保留原始基因块以供各折切片复用），
+                # mean/std 会在每折 FoldDatasetView 中严格按 fold_train_idx 重算。
+                need_raw_genes = self.rna_source_used != "counts"
+                if need_raw_genes:
+                    self.target_all, _, _, self.target_audit, self.raw_rna_genes_all = ce3.prepare_clean_rna_target(
+                        self.rna_file,
+                        self.cells,
+                        self.genes,
+                        np.arange(len(self.cells), dtype=np.int64),
+                        mode=effective_rna_mode,
+                        scale=self.rna_target_scale,
+                        clip_max=self.rna_target_clip_max,
+                        return_raw_genes=True,
+                    )
+                else:
+                    self.target_all, _, _, self.target_audit = ce3.prepare_clean_rna_target(
+                        self.rna_file,
+                        self.cells,
+                        self.genes,
+                        np.arange(len(self.cells), dtype=np.int64),
+                        mode=effective_rna_mode,
+                        scale=self.rna_target_scale,
+                        clip_max=self.rna_target_clip_max,
+                        return_raw_genes=False,
+                    )
+                    self.raw_rna_genes_all = None
+
+                self.rna_target_mode_used = str(self.target_audit.get("selected_mode", effective_rna_mode))
+                self.has_raw_counts_layer = bool(detected_raw_counts) if (self.rna_source_used == "counts" or probe_raw_counts_layer) else False
+                if self.host_cache_dir is not None and cache_hash is not None and cache_payload is not None:
+                    saved_npz = save_host_cache(
+                        self.host_cache_dir,
+                        cache_hash,
+                        cache_payload,
+                        raw_csr=self.raw_csr,
+                        peakvi_all=self.peakvi_all,
+                        target_all=self.target_all,
+                        raw_rna_genes_all=self.raw_rna_genes_all,
+                        target_audit=self.target_audit,
+                        batch_info=self.batch_info,
+                        rna_target_mode_used=self.rna_target_mode_used,
+                        has_raw_counts_layer=detected_raw_counts,
+                    )
+                    print(f"[LOBO Host] 已写入宿主缓存: {saved_npz}", flush=True)
+                print(
+                    f"[LOBO Host] 共享宿主数据加载完成 ({time.perf_counter() - t0:.1f}s) | "
+                    f"rna_target_mode={self.rna_target_mode_used} | has_raw_counts={self.has_raw_counts_layer}",
+                    flush=True,
+                )
         except Exception:
             self.close()
             raise
@@ -1374,8 +1652,9 @@ def _train_global_only_baseline(
 
     records = []
     history_rows = []
-    ckpt_dir = fold_dir / "checkpoints"
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    best_key = None
+    best_g = None
+    best_state_cpu = None
     for ep in range(1, epochs + 1):
         g_model.train()
         perm = torch.randperm(n_train, generator=shuffler, device=device)
@@ -1409,21 +1688,24 @@ def _train_global_only_baseline(
                 g_model, val_sp, None, cfg.EVAL_BATCH_SIZE,
                 compute_cis=False, use_global=True, use_context_gate=False, use_amp=use_amp,
             )
-            _, v_sum = compute_detailed_gene_split_metrics(v_true, v_pred, fold_data.genes)
-            ckpt_p = ckpt_dir / f"global_only_ep{ep:03d}.pt"
-            save_e3_checkpoint(g_model, fold_data, ckpt_p, extra={"mode": "global_only", "epoch": ep})
-            records.append({
+            _, v_sum = compute_detailed_gene_split_metrics(v_true, v_pred, fold_data.genes, compute_spearman=False)
+            rec = {
                 "epoch": ep,
                 "val_full_gene_pearson": v_sum["mean_gene_pearson"],
                 "val_recon": val_recon,
-                "path": str(ckpt_p),
-            })
+            }
+            records.append(rec)
+            cand_key = (rec["val_full_gene_pearson"], -rec["val_recon"], -rec["epoch"])
+            if best_key is None or cand_key > best_key:
+                best_key = cand_key
+                best_g = rec
+                best_state_cpu = _snapshot_state_dict_cpu(g_model)
             if export_audit_artifacts:
                 tr_eval_recon, tr_pred, tr_true = _eval_model_on_subset(
                     g_model, train_sp, fold_data.train_eval_local_idx, cfg.EVAL_BATCH_SIZE,
                     compute_cis=False, use_global=True, use_context_gate=False, use_amp=use_amp,
                 )
-                _, tr_sum = compute_detailed_gene_split_metrics(tr_true, tr_pred, fold_data.genes)
+                _, tr_sum = compute_detailed_gene_split_metrics(tr_true, tr_pred, fold_data.genes, compute_spearman=False)
                 history_rows.append({
                     "stage": "global_only",
                     "epoch": int(ep),
@@ -1445,12 +1727,11 @@ def _train_global_only_baseline(
         save_e3_checkpoint(g_model, fold_data, go_final_p, extra={"mode": "global_only", "epoch": epochs})
         extra_weights["global_only_final"] = str(go_final_p)
 
-    best_g = max(records, key=lambda r: (r["val_full_gene_pearson"], -r["val_recon"], -r["epoch"]))
     for hr in history_rows:
         if hr["epoch"] == int(best_g["epoch"]):
             hr["is_selected"] = True
-    best_ckpt = torch.load(best_g["path"], map_location="cpu", weights_only=True)
-    g_model = load_e3_checkpoint(best_ckpt, fold_data)
+    _restore_state_dict(g_model, best_state_cpu, device)
+    best_state_cpu = None
     if export_audit_artifacts:
         go_best_p = fold_dir / "model_global_only_best.pt"
         save_e3_checkpoint(g_model, fold_data, go_best_p, extra={"mode": "global_only", "epoch": int(best_g["epoch"])})
@@ -1484,8 +1765,6 @@ def run_single_fold(
     fold_idx = int(split_spec["fold_index"])
     test_batch = str(split_spec["test_batch"])
     fold_dir.mkdir(parents=True, exist_ok=True)
-    ckpt_dir = fold_dir / "checkpoints"
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
 
     device = host.device
     use_amp = device.type == "cuda" and bool(getattr(base_cfg, "USE_AMP_BF16", True))
@@ -1537,6 +1816,9 @@ def run_single_fold(
         opt1 = torch.optim.AdamW(model.cis_parameters(), lr=base_cfg.STAGE1_LR, weight_decay=0.0)
         sched1 = torch.optim.lr_scheduler.CosineAnnealingLR(opt1, T_max=s1_epochs, eta_min=base_cfg.STAGE1_LR * 0.05)
         stage1_records = []
+        best_s1_key = None
+        best_s1 = None
+        best_s1_state_cpu = None
 
         for epoch in range(1, s1_epochs + 1):
             model.train()
@@ -1588,8 +1870,8 @@ def run_single_fold(
                         model, train_sp, fold_data.train_eval_local_idx, base_cfg.EVAL_BATCH_SIZE,
                         compute_cis=True, use_global=False, use_context_gate=False, use_amp=use_amp,
                     )
-                    _, tr_sum_s1 = compute_detailed_gene_split_metrics(tr_true_s1, tr_pred_s1, fold_data.genes)
-                    _, va_sum_s1 = compute_detailed_gene_split_metrics(val_true_s1, val_pred_s1, fold_data.genes)
+                    _, tr_sum_s1 = compute_detailed_gene_split_metrics(tr_true_s1, tr_pred_s1, fold_data.genes, compute_spearman=False)
+                    _, va_sum_s1 = compute_detailed_gene_split_metrics(val_true_s1, val_pred_s1, fold_data.genes, compute_spearman=False)
                     audit_history_rows.append({
                         "stage": "stage1",
                         "epoch": int(epoch),
@@ -1610,26 +1892,28 @@ def run_single_fold(
                         flush=True,
                     )
                 if epoch >= s1_sel_start or epoch == s1_epochs:
-                    ckpt_p = ckpt_dir / f"stage1_ep{epoch:03d}.pt"
-                    save_e3_checkpoint(model, fold_data, ckpt_p, extra={"stage": 1, "epoch": epoch})
-                    stage1_records.append({
+                    rec_s1 = {
                         "epoch": epoch,
                         "val_cis_rank_proxy": val_cis_proxy,
                         "val_recon": val_recon,
-                        "path": str(ckpt_p),
-                    })
+                    }
+                    stage1_records.append(rec_s1)
+                    cand_key = (rec_s1["val_cis_rank_proxy"], -rec_s1["val_recon"], -rec_s1["epoch"])
+                    if best_s1_key is None or cand_key > best_s1_key:
+                        best_s1_key = cand_key
+                        best_s1 = rec_s1
+                        best_s1_state_cpu = _snapshot_state_dict_cpu(model)
 
         if export_audit_artifacts:
             s1_final_p = fold_dir / "model_stage1_final.pt"
             save_e3_checkpoint(model, fold_data, s1_final_p, extra={"stage": 1, "epoch": s1_epochs})
             saved_weights["stage1_final"] = str(s1_final_p)
 
-        best_s1 = max(stage1_records, key=lambda r: (r["val_cis_rank_proxy"], -r["val_recon"], -r["epoch"]))
         for hr in audit_history_rows:
             if hr["stage"] == "stage1" and hr["epoch"] == int(best_s1["epoch"]):
                 hr["is_selected"] = True
-        s1_ckpt = torch.load(best_s1["path"], map_location="cpu", weights_only=True)
-        model = load_e3_checkpoint(s1_ckpt, fold_data)
+        _restore_state_dict(model, best_s1_state_cpu, device)
+        best_s1_state_cpu = None
         if export_audit_artifacts:
             s1_best_p = fold_dir / "model_stage1_best.pt"
             save_e3_checkpoint(model, fold_data, s1_best_p, extra={"stage": 1, "epoch": int(best_s1["epoch"])})
@@ -1668,6 +1952,9 @@ def run_single_fold(
                 opt2, T_max=max(1, int(base_cfg.STAGE2_EPOCHS)), eta_min=base_cfg.STAGE2_LR * 0.05
             )
             stage2_records = []
+            best_s2_key = None
+            best_s2 = None
+            best_s2_state_cpu = None
             for ep2 in range(1, int(base_cfg.STAGE2_EPOCHS) + 1):
                 global_ep = s1_epochs + ep2
                 model.train()
@@ -1712,21 +1999,24 @@ def run_single_fold(
                         model, fold_data, "val", base_cfg.EVAL_BATCH_SIZE,
                         use_global=True, use_context_gate=base_cfg.USE_CONTEXT_GATE, use_amp=use_amp,
                     )
-                    _, r_sum = compute_detailed_gene_split_metrics(val_true, val_pred, fold_data.genes)
-                    ckpt_p = ckpt_dir / f"stage2_ep{global_ep:03d}.pt"
-                    save_e3_checkpoint(model, fold_data, ckpt_p, extra={"stage": 2, "epoch": global_ep})
-                    stage2_records.append({
+                    _, r_sum = compute_detailed_gene_split_metrics(val_true, val_pred, fold_data.genes, compute_spearman=False)
+                    rec_s2 = {
                         "epoch": global_ep,
                         "val_full_gene_pearson": r_sum["mean_gene_pearson"],
                         "val_recon": val_recon,
-                        "path": str(ckpt_p),
-                    })
+                    }
+                    stage2_records.append(rec_s2)
+                    cand_key = (rec_s2["val_full_gene_pearson"], -rec_s2["val_recon"], -rec_s2["epoch"])
+                    if best_s2_key is None or cand_key > best_s2_key:
+                        best_s2_key = cand_key
+                        best_s2 = rec_s2
+                        best_s2_state_cpu = _snapshot_state_dict_cpu(model)
                     if export_audit_artifacts:
                         tr_eval_recon, tr_pred_s2, tr_true_s2 = _eval_model_on_subset(
                             model, train_sp, fold_data.train_eval_local_idx, base_cfg.EVAL_BATCH_SIZE,
                             compute_cis=True, use_global=True, use_context_gate=base_cfg.USE_CONTEXT_GATE, use_amp=use_amp,
                         )
-                        _, tr_sum_s2 = compute_detailed_gene_split_metrics(tr_true_s2, tr_pred_s2, fold_data.genes)
+                        _, tr_sum_s2 = compute_detailed_gene_split_metrics(tr_true_s2, tr_pred_s2, fold_data.genes, compute_spearman=False)
                         audit_history_rows.append({
                             "stage": "stage2_e3c",
                             "epoch": int(global_ep),
@@ -1755,12 +2045,11 @@ def run_single_fold(
                 )
                 saved_weights["e3c_final"] = str(e3c_final_p)
 
-            best_s2 = max(stage2_records, key=lambda r: (r["val_full_gene_pearson"], -r["val_recon"], -r["epoch"]))
             for hr in audit_history_rows:
                 if hr["stage"] == "stage2_e3c" and hr["epoch"] == int(best_s2["epoch"]):
                     hr["is_selected"] = True
-            s2_ckpt = torch.load(best_s2["path"], map_location="cpu", weights_only=True)
-            model = load_e3_checkpoint(s2_ckpt, fold_data)
+            _restore_state_dict(model, best_s2_state_cpu, device)
+            best_s2_state_cpu = None
             selected_s2_epoch = best_s2["epoch"]
 
         if save_fold_weights or export_audit_artifacts:
@@ -1837,14 +2126,13 @@ def run_single_fold(
             )
             g_gpu_sig, _ = gold_matrix_to_edge_vec(fold_data, g_gpu_mat, np.full_like(g_gpu_mat, "ok", dtype=object))
 
-        # 清理本折临时中间 epoch checkpoint（保留 explicit saved_weights）
-        for p in ckpt_dir.glob("*.pt"):
-            p.unlink(missing_ok=True)
-
         # ---- 盲测批次真实金标准 & 训练侧跨批次真实 RNA 上限 ----
         if host.rna_source_used == "counts":
             y_test_real = host.target_all[test_sp.raw_row_indices]
             gold_rna_repr = f"counts->{host.rna_target_mode_used}"
+        elif host.raw_rna_genes_all is not None:
+            y_test_real = host.raw_rna_genes_all[test_sp.raw_row_indices]
+            gold_rna_repr = f"raw_layer:{host.rna_source_used}"
         else:
             y_test_real = host.rna_file.read(test_sp.cells, host.genes)
             gold_rna_repr = f"raw_layer:{host.rna_source_used}"
@@ -1874,10 +2162,12 @@ def run_single_fold(
 
         # 训练侧其余批次真实 RNA 跨批次上限 (train_batches_real_rna -> test_batch)
         remain_idx = np.sort(np.concatenate([fold_data.train_idx, fold_data.val_idx]))
-        remain_cells = [host.cells[i] for i in remain_idx]
         if host.rna_source_used == "counts":
             y_remain_real = host.target_all[remain_idx]
+        elif host.raw_rna_genes_all is not None:
+            y_remain_real = host.raw_rna_genes_all[remain_idx]
         else:
+            remain_cells = [host.cells[i] for i in remain_idx]
             y_remain_real = host.rna_file.read(remain_cells, host.genes)
         ceil_mat, ceil_st_mat, _ = ce3.gpu_fast_spearman_scores(
             host.raw_csr, remain_idx, host.local_peak_names,
@@ -1956,7 +2246,11 @@ def run_single_fold(
                     "rna_paired_cell_id": [host.cells[i] for i in fold_data.train_idx[fold_data.train_shuffle_perm]],
                     "rna_paired_batch": [str(host.batch_info["labels"][i]) for i in fold_data.train_idx[fold_data.train_shuffle_perm]],
                 })
-                shuf_df.to_csv(fold_dir / "fold_train_shuffle_map.csv.gz", index=False, compression="gzip")
+                shuf_df.to_csv(
+                    fold_dir / "fold_train_shuffle_map.csv.gz",
+                    index=False,
+                    compression={"method": "gzip", "compresslevel": 1},
+                )
 
             # 3) 全模型 × 全切分同口径对比与训练集基因均值基线
             split_targets = {
@@ -1986,7 +2280,9 @@ def run_single_fold(
                     comp_rows.append({"fold_index": fold_idx, "test_batch": test_batch, "model": m_name, "split": sp_name, **ssum})
             pd.DataFrame(comp_rows).to_csv(fold_dir / "fold_split_comparison_summary.csv", index=False)
             pd.concat(per_gene_frames, ignore_index=True).to_csv(
-                fold_dir / "fold_per_gene_split_metrics.csv.gz", index=False, compression="gzip",
+                fold_dir / "fold_per_gene_split_metrics.csv.gz",
+                index=False,
+                compression={"method": "gzip", "compresslevel": 1},
             )
 
             # 4) 压缩导出预测与双口径目标矩阵 + 完整元信息
@@ -2027,7 +2323,7 @@ def run_single_fold(
             audit_artifact_hashes["predictions_npz_sha256"] = ce3.sha256_file(npz_path)
 
             edges_path = fold_dir / "fold_all_edges.csv.gz"
-            edge_df.to_csv(edges_path, index=False, compression="gzip")
+            edge_df.to_csv(edges_path, index=False, compression={"method": "gzip", "compresslevel": 1})
             audit_artifact_hashes["all_edges_csv_gz_sha256"] = ce3.sha256_file(edges_path)
 
             pred_meta = {
@@ -2127,6 +2423,7 @@ def run_lobo_foreground(args) -> Path:
         device=device, batch_key=args.batch_key, batch_source=args.batch_source,
         rna_source_override=args.rna_source, rna_target_mode=args.rna_target_mode,
         probe_raw_counts_layer=bool(args.export_audit_artifacts),
+        host_cache_dir=args.host_cache_dir,
     )
     try:
         split_seed = int(args.seed if args.split_seed is None else args.split_seed)
@@ -2348,6 +2645,8 @@ def launch_background(args):
         cmd.extend(["--batch-key", args.batch_key])
     if args.rna_source:
         cmd.extend(["--rna-source", args.rna_source])
+    if args.host_cache_dir is not None:
+        cmd.extend(["--host-cache-dir", str(args.host_cache_dir)])
     if args.split_seed is not None:
         cmd.extend(["--split-seed", str(args.split_seed)])
     if args.skip_global_only:
@@ -2407,6 +2706,7 @@ def parse_args(argv=None):
     p.add_argument("--rna", type=Path, default=DEFAULT_RNA_PATH)
     p.add_argument("--atac", type=Path, default=DEFAULT_ATAC_PATH)
     p.add_argument("--snap-cache-dir", type=Path, default=DEFAULT_SNAP_CACHE_DIR)
+    p.add_argument("--host-cache-dir", type=Path, default=None, help="可选宿主预处理矩阵缓存目录（未压缩 npz，复用启动时读取结果）")
     p.add_argument("--epochs-s1", type=int, default=None)
     p.add_argument("--epochs-s2", type=int, default=None)
     p.add_argument("--batch-size", type=int, default=None)

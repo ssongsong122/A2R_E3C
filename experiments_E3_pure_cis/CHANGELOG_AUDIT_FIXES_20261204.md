@@ -46,3 +46,13 @@
 
 1. 先用独立 `--output-root` 跑完 `Fold 0` 四组 1 折先导对比（`scvi_normalized` + 审计导出、`counts` 原始计数对照、`within_batch_new_cells`、`within_batch` 打乱负对照）；
 2. 确认所有导出矩阵、曲线与漏洞修复指标口径全部对齐后，再按需扩展全 6 折及多种子评估。
+
+---
+
+## 五、零精度损失性能优化（Tier 1 + Tier 3，2026-12-04 补充）
+
+在保持数学定义与随机种子结果严格等价（`< 1e-12`）的前提下，消除了实测占单折 ~77% 耗时的 CPU 评测与重复 I/O 瓶颈：
+1. **向量化重写 [`common_e3.py`](common_e3.py) `evaluate_all_metrics`**：以纯 NumPy 基因切片、`np.lexsort`、`scipy.stats.rankdata` 与点积 NDCG 替代原先每折 32 次 × 1,877 基因的单线程 Pandas `groupby/sort_values/merge` 循环（极罕见重复 `(gene, peak)` 退化表自动回退原实现）。
+2. **跳过训练验证轮冗余 Spearman 秩计算（[`e3_trainer.py`](e3_trainer.py)、[`run_lobo_validation.py`](run_lobo_validation.py)）**：`compute_gene_cell_metrics` 与 `compute_detailed_gene_split_metrics` 新增 `compute_spearman: bool = True`，中间 epoch 选模与学习曲线仅计算 Pearson，仅在最终盲测/切分汇总表计算精确 `rankdata` Spearman。
+3. **选模 Checkpoint 常驻 CPU 内存 + 快速 gzip + 宿主原始矩阵复用（[`run_lobo_validation.py`](run_lobo_validation.py)）**：Stage 1 / Stage 2 / Global-Only 候选最佳状态仅保留在 CPU 内存字典中，不再每 2 个 epoch 往磁盘写入 ~77 MB 临时 `.pt`；大 `.csv.gz` 改为 `compresslevel=1`；非 `counts` 模式一次性保留 `raw_rna_genes_all` 内存切片供各折 `y_test_real` / `train_real_rna_ceiling` 复用，消除 6 折重复扫读 `.h5ad`。
+4. **HDF5 读取优化与可选 `--host-cache-dir`（[`common_e3.py`](common_e3.py)、[`run_lobo_validation.py`](run_lobo_validation.py)）**：`MatrixFile.read` 针对全列读取改用连续切片 `[:, :]` 并增大分块至 `1024`，`load_selected_csr` 分块增至 `4096`，`prepare_clean_rna_target` 在 `scale_log1p` 下单次读全块切片复用，不再读两遍；新增基于文件大小/mtime 与参数 SHA-256 校验的未压缩 `.npz` 宿主缓存 `--host-cache-dir`。

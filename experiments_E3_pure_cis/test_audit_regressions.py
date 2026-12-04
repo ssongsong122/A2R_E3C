@@ -377,6 +377,172 @@ class TestAuditRegressions(unittest.TestCase):
         with self.assertRaises(ValueError):
             rlv.validate_resume_fingerprint({"experiment_fingerprint": fp1}, fp2)
 
+    def test_evaluate_all_metrics_vectorized_matches_pandas_reference(self):
+        # 构造故意包含非连续基因行、预测平分、abs_true 平分、NaN/inf/-inf、非 ok 状态、k_ref=0、
+        # 小候选(n<=top_k)、常数预测、符号(0/正/负/NaN)、自定义 reference_col 等边界条件
+        rows = [
+            {"gene": "G_NORM", "peak": "p04", "m": 0.50, "m_sig": 0.50, "true_cor_score": 0.30, "true_cor_status": "ok", "custom_ref": True},
+            {"gene": "G_SMALL", "peak": "s02", "m": 0.40, "m_sig": -0.40, "true_cor_score": -0.35, "true_cor_status": "ok", "custom_ref": True},
+            {"gene": "G_NORM", "peak": "p01", "m": 0.50, "m_sig": -0.50, "true_cor_score": -0.45, "true_cor_status": "ok", "custom_ref": True},
+            {"gene": "G_NORM", "peak": "p02", "m": 0.50, "m_sig": 0.00, "true_cor_score": 0.45, "true_cor_status": "ok", "custom_ref": True},
+            {"gene": "G_NAN_PART", "peak": "n01", "m": np.nan, "m_sig": np.nan, "true_cor_score": 0.40, "true_cor_status": "ok", "custom_ref": True},
+            {"gene": "G_NORM", "peak": "p03", "m": 0.20, "m_sig": 0.20, "true_cor_score": 0.05, "true_cor_status": "ok", "custom_ref": False},
+            {"gene": "G_NORM", "peak": "p05", "m": np.nan, "m_sig": np.nan, "true_cor_score": 0.60, "true_cor_status": "constant_peak", "custom_ref": False},
+            {"gene": "G_SMALL", "peak": "s01", "m": 0.40, "m_sig": 0.40, "true_cor_score": 0.35, "true_cor_status": "ok", "custom_ref": True},
+            {"gene": "G_ZERO_REF", "peak": "z01", "m": 0.80, "m_sig": 0.80, "true_cor_score": 0.02, "true_cor_status": "ok", "custom_ref": False},
+            {"gene": "G_ZERO_REF", "peak": "z02", "m": 0.10, "m_sig": -0.10, "true_cor_score": -0.05, "true_cor_status": "ok", "custom_ref": False},
+            {"gene": "G_ALL_NAN", "peak": "a01", "m": np.nan, "m_sig": np.nan, "true_cor_score": 0.50, "true_cor_status": "ok", "custom_ref": True},
+            {"gene": "G_ALL_NAN", "peak": "a02", "m": np.inf, "m_sig": np.inf, "true_cor_score": 0.20, "true_cor_status": "ok", "custom_ref": True},
+            {"gene": "G_CONST_PRED", "peak": "c01", "m": 0.33, "m_sig": 0.33, "true_cor_score": 0.50, "true_cor_status": "ok", "custom_ref": True},
+            {"gene": "G_CONST_PRED", "peak": "c02", "m": 0.33, "m_sig": -0.33, "true_cor_score": -0.20, "true_cor_status": "ok", "custom_ref": True},
+            {"gene": "G_NAN_PART", "peak": "n02", "m": 0.70, "m_sig": 0.70, "true_cor_score": 0.05, "true_cor_status": "ok", "custom_ref": False},
+            {"gene": "G_NO_OK", "peak": "x01", "m": 0.90, "m_sig": 0.90, "true_cor_score": np.nan, "true_cor_status": "constant_gene", "custom_ref": False},
+        ]
+        # 再追加一个较大的随机多基因块验证 tie 与秩均值完全一致
+        rng = np.random.default_rng(123)
+        for gi in range(8):
+            gname = f"G_RAND_{gi}"
+            for pi in range(45):
+                sc = float(rng.choice([0.1, 0.2, 0.2, 0.5, 0.9]))
+                if rng.random() < 0.05:
+                    sc = np.nan
+                tc = float(rng.uniform(-0.6, 0.6))
+                st = "ok" if rng.random() > 0.05 else "constant_peak"
+                rows.append({
+                    "gene": gname,
+                    "peak": f"rp_{gi}_{pi:02d}",
+                    "m": sc,
+                    "m_sig": sc * (1.0 if rng.random() > 0.3 else -1.0),
+                    "true_cor_score": tc if st == "ok" else np.nan,
+                    "true_cor_status": st,
+                    "custom_ref": abs(tc) >= 0.25,
+                })
+        df = pd.DataFrame(rows)
+
+        for ref_col in [None, "custom_ref"]:
+            s_fast, r_fast, t_fast = ce3.evaluate_all_metrics(
+                df, "m", signed_col="m_sig", reference_col=ref_col,
+                abs_rho_threshold=0.10, top_k=3, bootstrap_repeats=50, seed=42,
+            )
+            s_ref, r_ref, t_ref = ce3._evaluate_all_metrics_pandas_fallback(
+                df, "m", signed_col="m_sig", reference_col=ref_col,
+                abs_rho_threshold=0.10, top_k=3, bootstrap_repeats=50, seed=42,
+            )
+            self.assertEqual(set(s_fast.keys()), set(s_ref.keys()))
+            for k in s_ref:
+                v1, v2 = s_fast[k], s_ref[k]
+                if v2 is None or isinstance(v2, (str, int)):
+                    self.assertEqual(v1, v2, msg=f"key={k}")
+                else:
+                    self.assertAlmostEqual(float(v1), float(v2), delta=1e-12, msg=f"key={k}")
+            pd.testing.assert_frame_equal(r_fast, r_ref, rtol=1e-12, atol=1e-12)
+            pd.testing.assert_frame_equal(t_fast, t_ref, rtol=1e-12, atol=1e-12)
+
+    def test_evaluate_all_metrics_duplicate_peaks_fallback(self):
+        df = pd.DataFrame([
+            {"gene": "G1", "peak": "p1", "m": 0.9, "m_sig": 0.9, "true_cor_score": 0.4, "true_cor_status": "ok"},
+            {"gene": "G1", "peak": "p1", "m": 0.2, "m_sig": 0.2, "true_cor_score": 0.1, "true_cor_status": "ok"},
+            {"gene": "G1", "peak": "p2", "m": 0.5, "m_sig": -0.5, "true_cor_score": -0.3, "true_cor_status": "ok"},
+        ])
+        s_fast, r_fast, t_fast = ce3.evaluate_all_metrics(df, "m", signed_col="m_sig", top_k=2, bootstrap_repeats=10, seed=42)
+        s_ref, r_ref, t_ref = ce3._evaluate_all_metrics_pandas_fallback(df, "m", signed_col="m_sig", top_k=2, bootstrap_repeats=10, seed=42)
+        self.assertEqual(s_fast["ref_hits"], s_ref["ref_hits"])
+        pd.testing.assert_frame_equal(r_fast, r_ref, rtol=1e-12, atol=1e-12)
+        pd.testing.assert_frame_equal(t_fast, t_ref, rtol=1e-12, atol=1e-12)
+
+    def test_compute_detailed_gene_split_metrics_skip_spearman_and_rankdata_equivalence(self):
+        rng = np.random.default_rng(19)
+        yt = rng.normal(1.5, 0.7, size=(64, 5)).astype(np.float64)
+        yp = yt + rng.normal(0.0, 0.2, size=yt.shape)
+        # 人为加入大量 ties 检验 average rank 一致性
+        yt[:20, 0] = 0.0
+        yp[:15, 0] = 0.0
+        genes = [f"G{i}" for i in range(5)]
+
+        df_full, sum_full = rlv.compute_detailed_gene_split_metrics(yt, yp, genes, compute_spearman=True)
+        df_skip, sum_skip = rlv.compute_detailed_gene_split_metrics(yt, yp, genes, compute_spearman=False)
+
+        np.testing.assert_allclose(df_full["pearson"].to_numpy(), df_skip["pearson"].to_numpy(), rtol=1e-12, atol=1e-12)
+        self.assertAlmostEqual(sum_full["mean_gene_pearson"], sum_skip["mean_gene_pearson"], delta=1e-12)
+        self.assertTrue(df_skip["spearman"].isna().all())
+        self.assertIsNone(sum_skip["mean_gene_spearman"])
+        self.assertEqual(sum_skip["n_defined_gene_spearman"], 0)
+
+        # 与 pandas Series.corr(method="spearman") 精确对照
+        for gi in range(len(genes)):
+            ref_sp = float(pd.Series(yt[:, gi]).corr(pd.Series(yp[:, gi]), method="spearman"))
+            self.assertAlmostEqual(float(df_full.loc[gi, "spearman"]), ref_sp, delta=1e-12)
+
+    def test_host_cache_roundtrip_and_invalidation(self):
+        from scipy import sparse
+
+        rng = np.random.default_rng(2026)
+        n_cells, n_genes, n_peaks = 12, 5, 7
+        raw_csr = sparse.csr_matrix((rng.random((n_cells, n_peaks)) > 0.6).astype(np.float32))
+        peakvi_all = rng.normal(size=(n_cells, 4)).astype(np.float32)
+        target_all = rng.uniform(0.0, 3.0, size=(n_cells, n_genes)).astype(np.float32)
+        raw_rna_genes_all = rng.uniform(0.0, 10.0, size=(n_cells, n_genes)).astype(np.float32)
+        batch_info = {
+            "batch_key": "batch",
+            "source_used": "rna",
+            "batches": ["AK01", "AK04"],
+            "counts": {"AK01": 6, "AK04": 6},
+            "labels": np.asarray(["AK01"] * 6 + ["AK04"] * 6, dtype=object),
+        }
+        base_kw = dict(
+            artifact_id="art1", cand_sha256="cand1", atac_size=100, atac_mtime_ns=1000,
+            atac_raw_counts_source="X", global_embed_key="X_peakvi",
+            rna_size=200, rna_mtime_ns=2000, rna_source_used="scvi_normalized",
+            effective_rna_mode="log1p", rna_target_scale=1e4, rna_target_clip_max=10.0,
+            batch_key="batch", batch_source="auto",
+            n_cells=n_cells, n_genes=n_genes, n_local_peaks=n_peaks,
+        )
+        h1, payload1 = rlv.build_host_cache_key(**base_kw)
+        h2, _ = rlv.build_host_cache_key(**{**base_kw, "rna_source_used": "counts"})
+        self.assertNotEqual(h1, h2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "host_cache"
+            saved_p = rlv.save_host_cache(
+                cache_dir, h1, payload1,
+                raw_csr=raw_csr, peakvi_all=peakvi_all, target_all=target_all,
+                raw_rna_genes_all=raw_rna_genes_all, target_audit={"selected_mode": "log1p"},
+                batch_info=batch_info, rna_target_mode_used="log1p", has_raw_counts_layer=True,
+            )
+            self.assertTrue(saved_p.is_file())
+            loaded = rlv.load_host_cache(
+                cache_dir, h1,
+                expected_n_cells=n_cells, expected_n_genes=n_genes, expected_n_local_peaks=n_peaks,
+            )
+            self.assertIsNotNone(loaded)
+            np.testing.assert_allclose(loaded["raw_csr"].toarray(), raw_csr.toarray())
+            np.testing.assert_allclose(loaded["peakvi_all"], peakvi_all)
+            np.testing.assert_allclose(loaded["target_all"], target_all)
+            np.testing.assert_allclose(loaded["raw_rna_genes_all"], raw_rna_genes_all)
+            self.assertTrue(np.array_equal(loaded["batch_info"]["labels"], batch_info["labels"]))
+            self.assertTrue(loaded["has_raw_counts_layer"])
+
+            # 参数改变导致 key 变化 -> 必须自动失效返回 None
+            self.assertIsNone(
+                rlv.load_host_cache(
+                    cache_dir, h2,
+                    expected_n_cells=n_cells, expected_n_genes=n_genes, expected_n_local_peaks=n_peaks,
+                )
+            )
+            # 期望维度不一致也必须失效返回 None
+            self.assertIsNone(
+                rlv.load_host_cache(
+                    cache_dir, h1,
+                    expected_n_cells=n_cells + 1, expected_n_genes=n_genes, expected_n_local_peaks=n_peaks,
+                )
+            )
+
+    def test_cli_parses_host_cache_dir(self):
+        args = rlv.parse_args(["--folds", "0", "--host-cache-dir", "/tmp/my_host_cache"])
+        self.assertEqual(args.host_cache_dir, Path("/tmp/my_host_cache"))
+        args_default = rlv.parse_args(["--folds", "0"])
+        self.assertIsNone(args_default.host_cache_dir)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

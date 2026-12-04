@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import ExitStack
 import hashlib
 import json
+import math
 from pathlib import Path
 import time
 import uuid
@@ -217,25 +218,31 @@ class MatrixFile:
         if self.matrix.shape != (len(self.obs), len(self.var)):
             raise ValueError(f"矩阵维度与 obs/var 不一致: {self.path}")
 
-    def read(self, cells, features, block_size=256):
+    def read(self, cells, features, block_size=1024):
         """按细胞 ID 和特征 ID 精确读取 float32 稠密子矩阵。"""
         rows = self.obs.index.get_indexer(cells)
         cols = self.var.index.get_indexer(features)
         if np.any(rows < 0) or np.any(cols < 0):
             raise ValueError("请求的细胞或特征在 h5ad 中缺失，拒绝静默求交")
         order = np.argsort(cols)
-        restore = np.argsort(order)
+        sorted_cols = cols[order]
+        is_identity_order = bool(np.array_equal(order, np.arange(len(cols))))
+        restore = None if is_identity_order else np.argsort(order)
+        all_cols_contiguous = bool(
+            len(cols) == len(self.var) and np.array_equal(sorted_cols, np.arange(len(self.var)))
+        )
         out = np.empty((len(rows), len(cols)), dtype=np.float32)
         for block in np.unique(rows // block_size):
             start = int(block) * block_size
             stop = min(start + block_size, len(self.obs))
             loc = np.flatnonzero(rows // block_size == block)
             if isinstance(self.matrix, h5py.Dataset):
-                chunk = self.matrix[start:stop, cols[order]]
+                chunk = self.matrix[start:stop, :] if all_cols_contiguous else self.matrix[start:stop, sorted_cols]
             else:
-                chunk = self.matrix.read(np.arange(start, stop), cols[order])
+                chunk = self.matrix.read(np.arange(start, stop), sorted_cols)
             chunk = chunk.toarray() if sparse.issparse(chunk) else np.asarray(chunk)
-            out[loc] = chunk[rows[loc] - start][:, restore]
+            sub_rows = chunk[rows[loc] - start]
+            out[loc] = sub_rows if restore is None else sub_rows[:, restore]
         if not np.isfinite(out).all() or np.any(out < 0):
             raise ValueError("读取的矩阵数据含 NaN/Inf 或负值")
         return out
@@ -288,7 +295,7 @@ def load_obsm_aligned(h5_path, key, cells):
     return aligned
 
 
-def load_selected_csr(matrix_file, rows, cols, chunk_size=1024):
+def load_selected_csr(matrix_file, rows, cols, chunk_size=4096):
     """将选中的 (N_cells, P_union) 矩阵分块加载并拼接为内存 CSR 矩阵。"""
     rows = np.asarray(rows, dtype=np.int64)
     cols = np.asarray(cols, dtype=np.int64)
@@ -310,9 +317,22 @@ def load_selected_csr(matrix_file, rows, cols, chunk_size=1024):
     return result
 
 
-def prepare_clean_rna_target(rna_file, cells, genes, train_idx, mode="auto", scale=1e4, clip_max=10.0, chunk_size=512):
+def prepare_clean_rna_target(
+    rna_file,
+    cells,
+    genes,
+    train_idx,
+    mode="auto",
+    scale=1e4,
+    clip_max=10.0,
+    chunk_size=1024,
+    return_raw_genes=False,
+):
     """构建严格无原地二次变换污染的干净 RNA target（每个细胞只执行一次变换）。"""
     all_genes = list(rna_file.var.index)
+    gene_col_idx = rna_file.var.index.get_indexer(genes)
+    if np.any(gene_col_idx < 0):
+        raise ValueError("请求的基因在 RNA h5ad 中缺失，拒绝静默求交")
     n_cells, n_genes = len(cells), len(genes)
 
     selected_mode = str(mode).lower()
@@ -327,16 +347,24 @@ def prepare_clean_rna_target(rna_file, cells, genes, train_idx, mode="auto", sca
         raise ValueError(f"E3 仅支持 log1p/scale_log1p 干净回归目标，收到: {selected_mode}")
 
     target = np.empty((n_cells, n_genes), dtype=np.float32)
+    raw_genes = np.empty((n_cells, n_genes), dtype=np.float32) if return_raw_genes else None
     cell_sums = np.empty(n_cells, dtype=np.float64)
     for start in range(0, n_cells, chunk_size):
         stop = min(start + chunk_size, n_cells)
         sub_cells = cells[start:stop]
-        block = np.array(rna_file.read(sub_cells, genes), dtype=np.float32, copy=True)
         if selected_mode == "scale_log1p":
-            totals = rna_file.read(sub_cells, all_genes).sum(axis=1, dtype=np.float64)
+            # 一次读取全基因块并复用切片，避免 scale_log1p 下重复读取目标基因
+            full_block = rna_file.read(sub_cells, all_genes)
+            totals = full_block.sum(axis=1, dtype=np.float64)
             cell_sums[start:stop] = totals
+            block = np.array(full_block[:, gene_col_idx], dtype=np.float32, copy=True)
+            if raw_genes is not None:
+                raw_genes[start:stop] = block
             block *= (float(scale) / np.maximum(totals, 1e-8))[:, None].astype(np.float32)
         else:
+            block = np.array(rna_file.read(sub_cells, genes), dtype=np.float32, copy=True)
+            if raw_genes is not None:
+                raw_genes[start:stop] = block
             cell_sums[start:stop] = block.sum(axis=1, dtype=np.float64)
         np.log1p(block, out=block)
         np.clip(block, 0.0, float(clip_max), out=block)
@@ -366,6 +394,8 @@ def prepare_clean_rna_target(rna_file, cells, genes, train_idx, mode="auto", sca
         "train_gene_std_mean": float(train_std.mean()),
         "train_gene_std_median": float(np.median(train_std)),
     }
+    if return_raw_genes:
+        return target, train_mean, train_std, audit, raw_genes
     return target, train_mean, train_std, audit
 
 
@@ -642,7 +672,57 @@ def _ndcg_at_k(gains_sorted, ideal_gains, k):
     return (dcg / idcg) if idcg > 0 else np.nan
 
 
-def evaluate_all_metrics(
+def _summarize_eval_rows(ref_rows, top_rows, score_col, top_k, bootstrap_repeats, seed):
+    ref_df = pd.DataFrame(ref_rows)
+    top_df = pd.DataFrame(top_rows)
+    summary = {"score_col": score_col}
+    if len(ref_df) > 0:
+        hits_arr = ref_df["hits"].to_numpy(dtype=np.float64)
+        k_arr = ref_df["k_reference"].to_numpy(dtype=np.float64)
+        p_arr = ref_df["precision_at_k"].to_numpy(dtype=np.float64)
+        boot_rng = _rng_for(seed, "bootstrap", score_col)
+        idx = boot_rng.integers(0, len(ref_df), size=(max(2, bootstrap_repeats), len(ref_df)))
+        boot_micro = hits_arr[idx].sum(axis=1) / k_arr[idx].sum(axis=1)
+        boot_macro = p_arr[idx].mean(axis=1)
+        summary.update(
+            {
+                "ref_n_genes": int(len(ref_df)),
+                "ref_total_links": int(k_arr.sum()),
+                "ref_hits": int(hits_arr.sum()),
+                "ref_micro_precision": float(hits_arr.sum() / k_arr.sum()),
+                "ref_macro_precision": float(p_arr.mean()),
+                "ref_micro_ci_low": float(np.quantile(boot_micro, 0.025)),
+                "ref_micro_ci_high": float(np.quantile(boot_micro, 0.975)),
+                "ref_macro_ci_low": float(np.quantile(boot_macro, 0.025)),
+                "ref_macro_ci_high": float(np.quantile(boot_macro, 0.975)),
+            }
+        )
+    else:
+        summary.update({"ref_n_genes": 0, "ref_total_links": 0, "ref_hits": 0, "ref_micro_precision": None, "ref_macro_precision": None})
+
+    if len(top_df) > 0:
+        total_cand = float(top_df["n_candidates"].sum())
+        total_fin = float(top_df["n_finite_predictions"].sum())
+        summary.update(
+            {
+                "top_k": int(top_k),
+                "top_n_genes": int(len(top_df)),
+                "finite_pred_fraction": (total_fin / total_cand) if total_cand > 0 else 0.0,
+                "frac_genes_candidates_le_topk": float((top_df["n_candidates"] <= int(top_k)).mean()),
+                "top_macro_precision": float(top_df["precision_at_k"].mean()),
+                "top_micro_precision": float(top_df["overlap"].sum() / top_df["denom"].sum()),
+                "full_spearman_mean": float(top_df["spearman_full"].dropna().mean()) if top_df["spearman_full"].notna().any() else None,
+                "ndcg_at_k_mean": float(top_df["ndcg_at_k"].dropna().mean()) if top_df["ndcg_at_k"].notna().any() else None,
+                "sign_agreement_macro": float(top_df["sign_agreement"].dropna().mean()) if top_df["sign_agreement"].notna().any() else None,
+            }
+        )
+    else:
+        summary.update({"top_k": int(top_k), "top_n_genes": 0, "top_macro_precision": None})
+
+    return summary, ref_df, top_df
+
+
+def _evaluate_all_metrics_pandas_fallback(
     table,
     score_col,
     *,
@@ -655,12 +735,7 @@ def evaluate_all_metrics(
     bootstrap_repeats=1000,
     seed=42,
 ):
-    """按口径 A（固定参考集 |rho|>=0.10）和口径 B（全基因 Top-30）统一评测候选排序。"""
-    required = {"gene", "peak", score_col, true_cor_col, true_status_col}
-    missing = required - set(table.columns)
-    if missing:
-        raise ValueError(f"评测表缺少必需列: {sorted(missing)}")
-
+    """Pandas 参照评测实现（用于重复 (gene, peak) 退化表的后备与等价性校验）。"""
     ref_rows = []
     top_rows = []
     has_signed = signed_col is not None and signed_col in table.columns
@@ -763,50 +838,202 @@ def evaluate_all_metrics(
                 }
             )
 
-    ref_df = pd.DataFrame(ref_rows)
-    top_df = pd.DataFrame(top_rows)
-    summary = {"score_col": score_col}
-    if len(ref_df) > 0:
-        hits_arr = ref_df["hits"].to_numpy(dtype=np.float64)
-        k_arr = ref_df["k_reference"].to_numpy(dtype=np.float64)
-        p_arr = ref_df["precision_at_k"].to_numpy(dtype=np.float64)
-        boot_rng = _rng_for(seed, "bootstrap", score_col)
-        idx = boot_rng.integers(0, len(ref_df), size=(max(2, bootstrap_repeats), len(ref_df)))
-        boot_micro = hits_arr[idx].sum(axis=1) / k_arr[idx].sum(axis=1)
-        boot_macro = p_arr[idx].mean(axis=1)
-        summary.update(
+    return _summarize_eval_rows(ref_rows, top_rows, score_col, top_k, bootstrap_repeats, seed)
+
+
+def _fast_spearman_1d(x: np.ndarray, y: np.ndarray) -> float:
+    rx = rankdata(x, method="average")
+    ry = rankdata(y, method="average")
+    rx = rx - rx.mean()
+    ry = ry - ry.mean()
+    denom = math.sqrt(float(np.dot(rx, rx) * np.dot(ry, ry)))
+    if denom <= 0.0:
+        return np.nan
+    return float(np.clip(np.dot(rx, ry) / denom, -1.0, 1.0))
+
+
+def evaluate_all_metrics(
+    table,
+    score_col,
+    *,
+    signed_col=None,
+    true_cor_col="true_cor_score",
+    true_status_col="true_cor_status",
+    reference_col=None,
+    abs_rho_threshold=0.10,
+    top_k=30,
+    bootstrap_repeats=1000,
+    seed=42,
+):
+    """按口径 A（固定参考集 |rho|>=0.10）和口径 B（全基因 Top-30）统一评测候选排序（纯 NumPy 向量化实现）。"""
+    required = {"gene", "peak", score_col, true_cor_col, true_status_col}
+    missing = required - set(table.columns)
+    if missing:
+        raise ValueError(f"评测表缺少必需列: {sorted(missing)}")
+
+    if len(table) == 0:
+        return _summarize_eval_rows([], [], score_col, top_k, bootstrap_repeats, seed)
+
+    # 极罕见退化情况（同一基因下存在重复 peak 名）回退至 Pandas merge 参照实现以保持 100% 行为一致
+    if table.duplicated(subset=["gene", "peak"]).any():
+        return _evaluate_all_metrics_pandas_fallback(
+            table,
+            score_col,
+            signed_col=signed_col,
+            true_cor_col=true_cor_col,
+            true_status_col=true_status_col,
+            reference_col=reference_col,
+            abs_rho_threshold=abs_rho_threshold,
+            top_k=top_k,
+            bootstrap_repeats=bootstrap_repeats,
+            seed=seed,
+        )
+
+    codes, uniques = pd.factorize(table["gene"], sort=False)
+    valid_row_mask = codes >= 0
+    if not bool(valid_row_mask.all()):
+        sub_table = table.loc[valid_row_mask]
+        codes, uniques = pd.factorize(sub_table["gene"], sort=False)
+    else:
+        sub_table = table
+
+    if len(uniques) == 0:
+        return _summarize_eval_rows([], [], score_col, top_k, bootstrap_repeats, seed)
+
+    # 按基因首次出现顺序稳定聚集行，保证基因遍历顺序及组内行顺序与 groupby(sort=False) 严格一致
+    is_grouped = bool(np.all(np.diff(codes) >= 0)) if len(codes) > 1 else True
+    if is_grouped:
+        peaks_all = sub_table["peak"].to_numpy()
+        raw_score_all = pd.to_numeric(sub_table[score_col], errors="coerce").to_numpy(dtype=np.float64)
+        true_cor_all = pd.to_numeric(sub_table[true_cor_col], errors="coerce").to_numpy(dtype=np.float64)
+        true_status_ok = (sub_table[true_status_col].to_numpy() == "ok")
+        has_ref_col = reference_col is not None and reference_col in sub_table.columns
+        ref_col_all = sub_table[reference_col].to_numpy(dtype=bool) if has_ref_col else None
+        has_signed = signed_col is not None and signed_col in sub_table.columns
+        signed_all = pd.to_numeric(sub_table[signed_col], errors="coerce").to_numpy(dtype=np.float64) if has_signed else None
+    else:
+        order = np.argsort(codes, kind="stable")
+        peaks_all = sub_table["peak"].to_numpy()[order]
+        raw_score_all = pd.to_numeric(sub_table[score_col], errors="coerce").to_numpy(dtype=np.float64)[order]
+        true_cor_all = pd.to_numeric(sub_table[true_cor_col], errors="coerce").to_numpy(dtype=np.float64)[order]
+        true_status_ok = (sub_table[true_status_col].to_numpy() == "ok")[order]
+        has_ref_col = reference_col is not None and reference_col in sub_table.columns
+        ref_col_all = sub_table[reference_col].to_numpy(dtype=bool)[order] if has_ref_col else None
+        has_signed = signed_col is not None and signed_col in sub_table.columns
+        signed_all = (
+            pd.to_numeric(sub_table[signed_col], errors="coerce").to_numpy(dtype=np.float64)[order]
+            if has_signed
+            else None
+        )
+
+    true_ok_all = true_status_ok & np.isfinite(true_cor_all)
+    abs_true_all = np.abs(true_cor_all)
+    score_finite_all = np.isfinite(raw_score_all)
+    neg_score_all = np.where(score_finite_all, -raw_score_all, 0.0)
+
+    counts = np.bincount(codes, minlength=len(uniques))
+    starts = np.empty(len(counts) + 1, dtype=np.int64)
+    starts[0] = 0
+    np.cumsum(counts, out=starts[1:])
+
+    inv_log2 = 1.0 / np.log2(np.arange(2, max(int(top_k), 1) + 2, dtype=np.float64))
+    uniques_list = uniques.tolist()
+
+    ref_rows = []
+    top_rows = []
+
+    for gi, gene in enumerate(uniques_list):
+        lo = int(starts[gi])
+        hi = int(starts[gi + 1])
+        n_total = hi - lo
+        if n_total <= 0:
+            continue
+
+        g_true_ok = true_ok_all[lo:hi]
+        valid_idx = np.flatnonzero(g_true_ok)
+        n_valid = len(valid_idx)
+        if n_valid == 0:
+            continue
+
+        v_abs = abs_true_all[lo:hi][valid_idx]
+        v_fin = score_finite_all[lo:hi][valid_idx]
+        v_neg = neg_score_all[lo:hi][valid_idx]
+
+        # 口径 A：固定参考集 Precision@K_ref
+        is_ref = ref_col_all[lo:hi][valid_idx] if ref_col_all is not None else (v_abs >= abs_rho_threshold)
+        k_ref = int(is_ref.sum())
+        if k_ref > 0:
+            ref_tie = _rng_for(seed, gene, "ref_tie").permutation(n_valid)
+            # np.lexsort 最后一维为主键：score_finite 降序 (~v_fin 升序) -> score 降序 (v_neg 升序) -> tie_order 升序
+            ref_ord = np.lexsort((ref_tie, v_neg, ~v_fin))
+            chosen = ref_ord[:k_ref]
+            hits = int((is_ref[chosen] & v_fin[chosen]).sum())
+            ref_rows.append(
+                {
+                    "gene": gene,
+                    "k_reference": k_ref,
+                    "hits": hits,
+                    "precision_at_k": hits / k_ref,
+                    "random_expected": k_ref / n_valid,
+                }
+            )
+
+        # 口径 B：全候选 Top-K / Spearman / NDCG / 方向一致率
+        denom = min(int(top_k), n_total)
+        v_peaks = peaks_all[lo:hi][valid_idx]
+        gold_ord = np.lexsort((v_peaks, -v_abs))
+        gold_k = min(denom, n_valid)
+        gold_top_local = valid_idx[gold_ord[:gold_k]]
+
+        top_tie = _rng_for(seed, gene, "top_tie").permutation(n_total)
+        g_fin = score_finite_all[lo:hi]
+        g_neg = neg_score_all[lo:hi]
+        pred_ord = np.lexsort((top_tie, g_neg, ~g_fin))
+        n_fin = int(g_fin.sum())
+        pred_top_local = pred_ord[:min(denom, n_fin)]
+
+        in_gold = np.zeros(n_total, dtype=bool)
+        in_gold[gold_top_local] = True
+        overlap = int(in_gold[pred_top_local].sum())
+
+        spearman_val = np.nan
+        if n_valid >= 2 and bool(v_fin.all()):
+            m_score = raw_score_all[lo:hi][valid_idx]
+            if float(m_score.max()) > float(m_score.min()) and float(v_abs.max()) > float(v_abs.min()):
+                spearman_val = _fast_spearman_1d(m_score, v_abs)
+
+        # 仅允许有限预测参与 NDCG 排序，不足 denom 的位置增益等价为 0（修复 F06）
+        if len(pred_top_local) > 0:
+            g_gain = np.where(g_true_ok, abs_true_all[lo:hi], 0.0)
+            pred_g = g_gain[pred_top_local]
+            dcg = float(np.dot(pred_g, inv_log2[:len(pred_g)]))
+        else:
+            dcg = 0.0
+        ideal_g = v_abs[gold_ord[:gold_k]]
+        idcg = float(np.dot(ideal_g, inv_log2[:len(ideal_g)]))
+        ndcg_val = (dcg / idcg) if idcg > 0.0 else np.nan
+
+        sign_acc = np.nan
+        if has_signed and signed_all is not None:
+            g_sig = signed_all[lo:hi]
+            g_tc = true_cor_all[lo:hi]
+            sign_mask = g_true_ok & np.isfinite(g_sig) & (g_sig != 0.0) & (g_tc != 0.0)
+            if np.any(sign_mask):
+                sign_acc = float(np.mean(np.sign(g_sig[sign_mask]) == np.sign(g_tc[sign_mask])))
+
+        top_rows.append(
             {
-                "ref_n_genes": int(len(ref_df)),
-                "ref_total_links": int(k_arr.sum()),
-                "ref_hits": int(hits_arr.sum()),
-                "ref_micro_precision": float(hits_arr.sum() / k_arr.sum()),
-                "ref_macro_precision": float(p_arr.mean()),
-                "ref_micro_ci_low": float(np.quantile(boot_micro, 0.025)),
-                "ref_micro_ci_high": float(np.quantile(boot_micro, 0.975)),
-                "ref_macro_ci_low": float(np.quantile(boot_macro, 0.025)),
-                "ref_macro_ci_high": float(np.quantile(boot_macro, 0.975)),
+                "gene": gene,
+                "n_candidates": n_total,
+                "n_finite_predictions": n_fin,
+                "denom": denom,
+                "overlap": overlap,
+                "precision_at_k": overlap / denom,
+                "spearman_full": spearman_val,
+                "ndcg_at_k": ndcg_val,
+                "sign_agreement": sign_acc,
+                "random_expected": gold_k / n_total,
             }
         )
-    else:
-        summary.update({"ref_n_genes": 0, "ref_total_links": 0, "ref_hits": 0, "ref_micro_precision": None, "ref_macro_precision": None})
 
-    if len(top_df) > 0:
-        total_cand = float(top_df["n_candidates"].sum())
-        total_fin = float(top_df["n_finite_predictions"].sum())
-        summary.update(
-            {
-                "top_k": int(top_k),
-                "top_n_genes": int(len(top_df)),
-                "finite_pred_fraction": (total_fin / total_cand) if total_cand > 0 else 0.0,
-                "frac_genes_candidates_le_topk": float((top_df["n_candidates"] <= int(top_k)).mean()),
-                "top_macro_precision": float(top_df["precision_at_k"].mean()),
-                "top_micro_precision": float(top_df["overlap"].sum() / top_df["denom"].sum()),
-                "full_spearman_mean": float(top_df["spearman_full"].dropna().mean()) if top_df["spearman_full"].notna().any() else None,
-                "ndcg_at_k_mean": float(top_df["ndcg_at_k"].dropna().mean()) if top_df["ndcg_at_k"].notna().any() else None,
-                "sign_agreement_macro": float(top_df["sign_agreement"].dropna().mean()) if top_df["sign_agreement"].notna().any() else None,
-            }
-        )
-    else:
-        summary.update({"top_k": int(top_k), "top_n_genes": 0, "top_macro_precision": None})
-
-    return summary, ref_df, top_df
+    return _summarize_eval_rows(ref_rows, top_rows, score_col, top_k, bootstrap_repeats, seed)

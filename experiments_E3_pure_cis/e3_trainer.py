@@ -10,6 +10,7 @@ import time
 
 import numpy as np
 import pandas as pd
+from scipy.stats import rankdata
 import torch
 from torch.nn import functional as F
 
@@ -27,7 +28,7 @@ def pearson_loss(pred: torch.Tensor, target: torch.Tensor, dim: int) -> torch.Te
     return 1.0 - corr.mean()
 
 
-def compute_gene_cell_metrics(y_true: np.ndarray, y_pred: np.ndarray, genes: list[str]):
+def compute_gene_cell_metrics(y_true: np.ndarray, y_pred: np.ndarray, genes: list[str], *, compute_spearman: bool = True):
     """向量化计算每个基因与细胞的 Pearson / Spearman 相关系数。"""
     def _pearson_cols(a, b):
         ac = a - a.mean(axis=0, keepdims=True)
@@ -39,9 +40,16 @@ def compute_gene_cell_metrics(y_true: np.ndarray, y_pred: np.ndarray, genes: lis
         return out
 
     gene_p = _pearson_cols(y_true, y_pred)
-    rank_true = pd.DataFrame(y_true).rank(axis=0, method="average").to_numpy(dtype=np.float64)
-    rank_pred = pd.DataFrame(y_pred).rank(axis=0, method="average").to_numpy(dtype=np.float64)
-    gene_s = _pearson_cols(rank_true, rank_pred)
+    if compute_spearman:
+        rank_true = rankdata(y_true, axis=0, method="average")
+        rank_pred = rankdata(y_pred, axis=0, method="average")
+        gene_s = _pearson_cols(rank_true, rank_pred)
+        mean_sp = float(np.nanmean(gene_s)) if np.isfinite(gene_s).any() else float("nan")
+        med_sp = float(np.nanmedian(gene_s)) if np.isfinite(gene_s).any() else float("nan")
+    else:
+        gene_s = np.full(len(genes), np.nan, dtype=np.float64)
+        mean_sp = float("nan")
+        med_sp = float("nan")
     gene_df = pd.DataFrame({"gene": genes, "pearson": gene_p, "spearman": gene_s, "n_finite_cells": len(y_true)})
     cell_p = _pearson_cols(y_true.T, y_pred.T)
     return gene_df, {
@@ -49,8 +57,8 @@ def compute_gene_cell_metrics(y_true: np.ndarray, y_pred: np.ndarray, genes: lis
         "n_genes": int(len(genes)),
         "mean_gene_pearson": float(np.nanmean(gene_p)),
         "median_gene_pearson": float(np.nanmedian(gene_p)),
-        "mean_gene_spearman": float(np.nanmean(gene_s)),
-        "median_gene_spearman": float(np.nanmedian(gene_s)),
+        "mean_gene_spearman": mean_sp,
+        "median_gene_spearman": med_sp,
         "mean_cell_pearson": float(np.nanmean(cell_p)),
         "median_cell_pearson": float(np.nanmedian(cell_p)),
     }
@@ -236,7 +244,7 @@ def run_e3_variant(cfg, shared_data: SparseGPUDataset | None = None):
                 val_recon, val_cis_proxy, val_pred, _, val_true = evaluate_split_e3(
                     model, data, "val", cfg.EVAL_BATCH_SIZE, use_global=False, use_context_gate=False, use_amp=use_amp
                 )
-                _, r_sum = compute_gene_cell_metrics(val_true, val_pred, data.genes)
+                _, r_sum = compute_gene_cell_metrics(val_true, val_pred, data.genes, compute_spearman=False)
                 _, sig_cis = model.native_cis_scores()
                 diag_df = build_edge_ranking_df(data, val_gold_vec, val_gold_st, {"native_cis_score": np.abs(sig_cis)})
                 diag_m, _, _ = ce3.evaluate_all_metrics(
@@ -331,7 +339,7 @@ def run_e3_variant(cfg, shared_data: SparseGPUDataset | None = None):
                     val_recon, _, val_pred, _, val_true = evaluate_split_e3(
                         model, data, "val", cfg.EVAL_BATCH_SIZE, use_global=True, use_context_gate=cfg.USE_CONTEXT_GATE, use_amp=use_amp
                     )
-                    _, r_sum = compute_gene_cell_metrics(val_true, val_pred, data.genes)
+                    _, r_sum = compute_gene_cell_metrics(val_true, val_pred, data.genes, compute_spearman=False)
                     row.update(val_recon=val_recon, val_full_gene_pearson=r_sum["mean_gene_pearson"])
                     ckpt_p = run_dir / "checkpoints" / f"stage2_ep{global_ep:03d}.pt"
                     save_e3_checkpoint(model, data, ckpt_p, extra={"stage": 2, "epoch": global_ep})
