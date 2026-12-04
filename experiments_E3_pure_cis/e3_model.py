@@ -17,6 +17,8 @@ from torch.nn import functional as F
 
 import common_e3 as ce3
 
+exact_two_stage_deletion_delta = ce3.exact_two_stage_deletion_delta
+
 
 def softplus_inverse(values: np.ndarray, min_val: float = 1e-4, max_val: float = 15.0) -> np.ndarray:
     """softplus(x) 的精确反函数，用于锚定基因基础表达水平。"""
@@ -439,7 +441,8 @@ class FastSparseCisA2R(nn.Module):
                 local_sum.index_add_(0, flat_target, contrib.float())
         local_sum = local_sum.view(B, self.n_genes)
 
-        local_logit = torch.clamp(self.gene_bias.unsqueeze(0) + local_sum, -20.0, 20.0)
+        local_logit_raw = self.gene_bias.unsqueeze(0) + local_sum
+        local_logit = torch.clamp(local_logit_raw, -20.0, 20.0)
         local_pred_log = torch.clamp(F.softplus(local_logit), 0.0, 20.0)
         rank_pred = self.cis_rank_scale.unsqueeze(0) * local_sum + self.cis_rank_bias.unsqueeze(0)
 
@@ -450,6 +453,7 @@ class FastSparseCisA2R(nn.Module):
             "y_pred_log": y_pred_log,
             "local_pred_log": local_pred_log,
             "rank_pred": rank_pred,
+            "local_logit_raw": local_logit_raw,
             "local_logit": local_logit,
             "global_logit": global_logit,
             "full_logit": full_logit,
@@ -465,7 +469,7 @@ class FastSparseCisA2R(nn.Module):
         use_global: Optional[bool] = None,
         use_context_gate: Optional[bool] = None,
     ):
-        """在 GPU 上仅对非零边执行单次前向解析局部删除（未开放峰精确贡献为 0），毫秒级产出全量归因。"""
+        """fixed-PeakVI 局部顺式删边归因：保持全局 PeakVI 潜变量不变，按前向真实两层 [-20, 20] 截断重算单边置零差值（修复 F05）。"""
         self.eval()
         t0 = time.perf_counter()
         active_global = self.use_global if use_global is None else bool(use_global)
@@ -483,7 +487,8 @@ class FastSparseCisA2R(nn.Module):
                 split_data, batch_idx, peak_dropout=0.0,
                 use_global=active_global, use_context_gate=active_gate,
             )
-            full_logit = out["full_logit"]
+            local_logit_raw = out["local_logit_raw"]
+            global_logit = out["global_logit"]
             y_base = out["y_pred_log"]
             global_ctx = out["global_ctx"]
 
@@ -498,7 +503,8 @@ class FastSparseCisA2R(nn.Module):
                 contrib = contrib * (1.0 + self.context_gate_scale * torch.tanh(dot_g))
 
             g_ids = self.edge_gene[e_ids]
-            logit_wo = torch.clamp(full_logit[c_ids, g_ids] - contrib, -20.0, 20.0)
+            local_wo = torch.clamp(local_logit_raw[c_ids, g_ids] - contrib, -20.0, 20.0)
+            logit_wo = torch.clamp(local_wo + global_logit[c_ids, g_ids], -20.0, 20.0)
             y_wo = torch.clamp(F.softplus(logit_wo), 0.0, 20.0)
             delta = y_base[c_ids, g_ids] - y_wo
 

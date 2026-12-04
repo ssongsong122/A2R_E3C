@@ -9,17 +9,56 @@ from pathlib import Path
 import time
 import uuid
 
-import h5py
 import numpy as np
 import pandas as pd
 from scipy import sparse
 from scipy.stats import rankdata
-import torch
+
+try:
+    import h5py
+except ImportError:
+    h5py = None
+
+try:
+    import torch
+except ImportError:
+    torch = None
 
 try:
     from anndata.io import read_elem
 except ImportError:
-    from anndata.experimental import read_elem
+    try:
+        from anndata.experimental import read_elem
+    except ImportError:
+        read_elem = None
+
+
+def exact_two_stage_deletion_delta(local_logit_raw, global_logit, contrib):
+    """按前向真实两层 [-20, 20] 截断顺序计算 fixed-PeakVI 单边置零后的预测差值 y_base - y_wo（修复 F05）。"""
+    def _softplus(x):
+        return np.where(x > 20.0, x, np.log1p(np.exp(np.clip(x, -40.0, 20.0))))
+
+    if torch is not None and isinstance(local_logit_raw, torch.Tensor):
+        local_base = torch.clamp(local_logit_raw, -20.0, 20.0)
+        full_base = torch.clamp(local_base + global_logit, -20.0, 20.0)
+        y_base = torch.clamp(torch.nn.functional.softplus(full_base), 0.0, 20.0)
+
+        local_wo = torch.clamp(local_logit_raw - contrib, -20.0, 20.0)
+        full_wo = torch.clamp(local_wo + global_logit, -20.0, 20.0)
+        y_wo = torch.clamp(torch.nn.functional.softplus(full_wo), 0.0, 20.0)
+        return y_base - y_wo
+
+    lr = np.asarray(local_logit_raw, dtype=np.float64)
+    gl = np.asarray(global_logit, dtype=np.float64)
+    ct = np.asarray(contrib, dtype=np.float64)
+    local_base = np.clip(lr, -20.0, 20.0)
+    full_base = np.clip(local_base + gl, -20.0, 20.0)
+    y_base = np.clip(_softplus(full_base), 0.0, 20.0)
+
+    local_wo = np.clip(lr - ct, -20.0, 20.0)
+    full_wo = np.clip(local_wo + gl, -20.0, 20.0)
+    y_wo = np.clip(_softplus(full_wo), 0.0, 20.0)
+    return y_base - y_wo
 
 
 def assert_debug_enabled():
@@ -682,8 +721,10 @@ def evaluate_all_metrics(
             if len(merged) >= 2 and merged["score_finite"].all() and merged["score_val"].nunique() > 1 and merged["abs_true"].nunique() > 1:
                 spearman_val = float(merged["score_val"].corr(merged["abs_true"], method="spearman"))
 
+            # 仅允许有限预测参与 NDCG 排序，不足 denom 的位置以 0 增益填充（修复 F06）
             pred_gains = (
-                pred_ordered.head(denom)
+                pred_ordered.loc[pred_ordered["score_finite"]]
+                .head(denom)
                 .merge(valid[["peak", "abs_true"]], on="peak", how="left")["abs_true"]
                 .fillna(0.0)
                 .to_numpy(dtype=np.float64)
@@ -711,6 +752,7 @@ def evaluate_all_metrics(
                 {
                     "gene": gene,
                     "n_candidates": n_total,
+                    "n_finite_predictions": int(g_copy["score_finite"].sum()),
                     "denom": denom,
                     "overlap": overlap,
                     "precision_at_k": overlap / denom,
@@ -749,10 +791,14 @@ def evaluate_all_metrics(
         summary.update({"ref_n_genes": 0, "ref_total_links": 0, "ref_hits": 0, "ref_micro_precision": None, "ref_macro_precision": None})
 
     if len(top_df) > 0:
+        total_cand = float(top_df["n_candidates"].sum())
+        total_fin = float(top_df["n_finite_predictions"].sum())
         summary.update(
             {
                 "top_k": int(top_k),
                 "top_n_genes": int(len(top_df)),
+                "finite_pred_fraction": (total_fin / total_cand) if total_cand > 0 else 0.0,
+                "frac_genes_candidates_le_topk": float((top_df["n_candidates"] <= int(top_k)).mean()),
                 "top_macro_precision": float(top_df["precision_at_k"].mean()),
                 "top_micro_precision": float(top_df["overlap"].sum() / top_df["denom"].sum()),
                 "full_spearman_mean": float(top_df["spearman_full"].dropna().mean()) if top_df["spearman_full"].notna().any() else None,

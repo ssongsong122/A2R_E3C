@@ -205,12 +205,15 @@ class TestE3Suite(unittest.TestCase):
                             ct = float(val * w_all[ei] * gate)
                             contribs.append(ct)
                             loc_sum += ct
-                        full_l = np.clip(float(model.gene_bias[gi].item()) + loc_sum + g_logit[c, gi], -20.0, 20.0)
+                        local_raw = float(model.gene_bias[gi].item()) + loc_sum
+                        local_l = float(np.clip(local_raw, -20.0, 20.0))
+                        full_l = float(np.clip(local_l + g_logit[c, gi], -20.0, 20.0))
                         base_y = float(np.clip(math.log1p(math.exp(full_l)) if full_l < 15 else full_l, 0.0, 20.0))
                         dense_y[c, gi] = base_y
                         for k_pos, ei in enumerate(range(lo, hi)):
                             if is_open[c, data.edge_peak_np[ei]] > 0:
-                                l_wo = np.clip(full_l - contribs[k_pos], -20.0, 20.0)
+                                local_wo = float(np.clip(local_raw - contribs[k_pos], -20.0, 20.0))
+                                l_wo = float(np.clip(local_wo + g_logit[c, gi], -20.0, 20.0))
                                 y_wo = float(np.clip(math.log1p(math.exp(l_wo)) if l_wo < 15 else l_wo, 0.0, 20.0))
                                 bruteforce_del_abs[ei] += abs(base_y - y_wo)
                 bruteforce_del_abs /= ((data.train_gene_std[data.edge_gene_np] + 1e-6) * sp.n_cells)
@@ -218,6 +221,14 @@ class TestE3Suite(unittest.TestCase):
                 self.assertTrue(np.allclose(sparse_out["y_pred_log"].detach().numpy(), dense_y, atol=1e-5))
                 sparse_del_abs, _, _ = model.compute_exact_local_deletion_sparse(sp, batch_size=5, use_global=True, use_context_gate=True)
                 self.assertTrue(np.allclose(sparse_del_abs, bruteforce_del_abs, atol=1e-5))
+
+                # 饱和区间回归测试（F05）：当 local_logit_raw 删边前后均饱和到 +20 时，真实置零差值必须严格为 0
+                with torch.no_grad():
+                    model.gene_bias.fill_(30.0)
+                    model.edge_residual.fill_(0.0)
+                    model.edge_residual[0] = 5.0
+                sat_del_abs, _, _ = model.compute_exact_local_deletion_sparse(sp, batch_size=5, use_global=False, use_context_gate=False)
+                self.assertTrue(np.allclose(sat_del_abs[0], 0.0, atol=1e-6))
             finally:
                 data.close()
 

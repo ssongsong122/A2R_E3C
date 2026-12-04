@@ -10,7 +10,10 @@ import re
 import sys
 from typing import Optional
 
-import h5py
+try:
+    import h5py
+except ImportError:
+    h5py = None
 import numpy as np
 import pandas as pd
 
@@ -21,7 +24,10 @@ if str(SUITE_ROOT) not in sys.path:
 try:
     from anndata.io import read_elem
 except ImportError:
-    from anndata.experimental import read_elem
+    try:
+        from anndata.experimental import read_elem
+    except ImportError:
+        read_elem = None
 
 
 DEFAULT_RNA_PATH = Path("/cloud/cloud-ssd1/data/rna_scvi_8batch_corrected.h5ad")
@@ -65,6 +71,8 @@ def load_gene_symbol_map(rna_path: Optional[Path], genes: list[str]) -> dict[str
         if rna_path is not None:
             print(f"[提示] 未找到 RNA 文件 {rna_path}，gene_symbol 将留空。", flush=True)
         return {g: "" for g in genes}
+    if h5py is None or read_elem is None:
+        raise RuntimeError("读取 RNA var 基因符号需要安装 h5py 与 anndata。")
     with h5py.File(rna_path, "r") as handle:
         var = read_elem(handle["var"])
     var.index = var.index.astype(str)
@@ -103,15 +111,27 @@ def _score_gene_method(group: pd.DataFrame, score_col: str, top_k: int, abs_rho_
     order_df = pd.DataFrame(
         {
             "peak": group["peak"].to_numpy(),
+            "is_true_ok": true_ok.to_numpy(),
             "score_finite": score_finite,
             "score_val": np.where(score_finite, raw_score, -np.inf),
         },
         index=group.index,
     ).sort_values(["score_finite", "score_val", "peak"], ascending=[False, False, True], kind="stable")
 
-    a2r_top = set(order_df.head(top_k)["peak"])
+    # 仅允许有限预测进入 Top-K，并以固定候选分母计算准确率（修复 N02，禁止缺值缩小分母）
+    finite_order = order_df.loc[order_df["score_finite"]]
+    a2r_top = set(finite_order.head(top_k)["peak"])
+    denom = min(int(top_k), n_cand)
     overlap = len(a2r_top & stat_top)
-    accuracy = (overlap / len(a2r_top)) if len(stat_top) > 0 and len(a2r_top) > 0 else None
+    if len(stat_top) == 0:
+        accuracy = None
+        top_peak_status = "no_valid_statistical_reference"
+    elif len(a2r_top) == 0:
+        accuracy = 0.0
+        top_peak_status = "no_valid_prediction"
+    else:
+        accuracy = (overlap / denom) if denom > 0 else None
+        top_peak_status = "ok" if accuracy is not None else "no_valid_statistical_reference"
 
     # 强相关参考集 |rho| >= threshold 命中数
     strong_mask = true_ok.to_numpy() & (np.nan_to_num(abs_true, nan=-1.0) >= abs_rho_threshold)
@@ -119,8 +139,9 @@ def _score_gene_method(group: pd.DataFrame, score_col: str, top_k: int, abs_rho_
     ref_hits = np.nan
     ref_acc_pct = np.nan
     if k_ref > 0:
-        valid_order = order_df.loc[valid_idx]
-        chosen_peaks = set(valid_order.loc[valid_order["score_finite"]].head(k_ref)["peak"])
+        # 严格保持 order_df 的模型分数降序排列，不得用 valid_idx 重排覆盖模型顺序（修复 N01）
+        valid_order = order_df.loc[order_df["is_true_ok"] & order_df["score_finite"]]
+        chosen_peaks = set(valid_order.head(k_ref)["peak"])
         ref_peaks = set(group.loc[strong_mask, "peak"])
         ref_hits = int(len(chosen_peaks & ref_peaks))
         ref_acc_pct = ref_hits / k_ref * 100.0
@@ -141,7 +162,7 @@ def _score_gene_method(group: pd.DataFrame, score_col: str, top_k: int, abs_rho_
         "n_top_peak_overlap": overlap,
         "a2r_top_peak_accuracy": accuracy,
         "a2r_top_peak_accuracy_percent": (accuracy * 100.0) if accuracy is not None else np.nan,
-        "top_peak_status": "ok" if accuracy is not None else "no_valid_statistical_reference",
+        "top_peak_status": top_peak_status,
         "k_ref_010": k_ref,
         "ref_010_hits": ref_hits,
         "ref_010_accuracy_percent": ref_acc_pct,

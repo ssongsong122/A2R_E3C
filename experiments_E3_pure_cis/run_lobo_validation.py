@@ -229,6 +229,66 @@ def inspect_h5ad_obs_batches(rna_path: Path, atac_path: Path, baseline_dir: Opti
     }
 
 
+def _hash_code_files(code_root: Path) -> dict[str, str]:
+    """计算核心源码 SHA256，用于断点续跑防混跑校验（F11）。"""
+    out: dict[str, str] = {}
+    for fname in ("common_e3.py", "e3_model.py", "e3_trainer.py", "run_E3_suite.py", "run_lobo_validation.py"):
+        fp = Path(code_root) / fname
+        if fp.is_file():
+            out[fname] = hashlib.sha256(fp.read_bytes()).hexdigest()
+    return out
+
+
+def build_resume_fingerprint(
+    *,
+    batch_key: str,
+    batches: list[str],
+    n_cells: int,
+    cand_sha256: str,
+    val_mode: str,
+    val_frac: float,
+    gold_engine: str,
+    skip_global_only: bool,
+    seed: int,
+    stage1_epochs: int,
+    stage2_epochs: int,
+    batch_size: int,
+    rna_target_source: str,
+    code_root: Path = SUITE_ROOT,
+) -> dict[str, Any]:
+    """构建完整的实验身份指纹，防止 --resume-dir 静默混用不同数据/配置/代码的结果（修复 F11）。"""
+    return {
+        "schema_version": 2,
+        "batch_key": str(batch_key),
+        "batches": [str(b) for b in batches],
+        "n_cells": int(n_cells),
+        "cand_sha256": str(cand_sha256),
+        "val_mode": str(val_mode),
+        "val_frac": float(val_frac),
+        "gold_engine": str(gold_engine),
+        "skip_global_only": bool(skip_global_only),
+        "seed": int(seed),
+        "stage1_epochs": int(stage1_epochs),
+        "stage2_epochs": int(stage2_epochs),
+        "batch_size": int(batch_size),
+        "rna_target_source": str(rna_target_source),
+        "code_sha256": _hash_code_files(code_root),
+    }
+
+
+def validate_resume_fingerprint(prev_manifest: dict[str, Any], current_fp: dict[str, Any]) -> None:
+    """校验断点续跑前后的完整实验指纹是否一致；任意核心字段冲突或缺少指纹均报错。"""
+    prev_fp = prev_manifest.get("experiment_fingerprint")
+    if not isinstance(prev_fp, dict):
+        raise ValueError("旧 lobo_manifest.json 缺少完整 experiment_fingerprint，拒绝 --resume-dir 静默续跑。")
+    diffs = []
+    for k, cur_val in current_fp.items():
+        if prev_fp.get(k) != cur_val:
+            diffs.append(f"{k}: prev={prev_fp.get(k)!r} vs curr={cur_val!r}")
+    if diffs:
+        raise ValueError(f"断点续跑指纹不一致（拒绝混合不同配置/数据/代码的结果）: {'; '.join(diffs)}")
+
+
 def resolve_batch_labels(
     rna_obs: Optional[pd.DataFrame],
     atac_obs: Optional[pd.DataFrame],
@@ -430,8 +490,9 @@ def evaluate_distance_bins(
     dist_vals = pd.to_numeric(edge_df["distance_to_tss"], errors="coerce").to_numpy(dtype=np.float64)
     scopes: list[tuple[str, pd.DataFrame]] = [("all", edge_df)]
     for bin_name, lo, hi in DISTANCE_BINS:
+        # 严格互斥半开/闭区间：[0, 2000], (2000, 20000], (20000, +inf)（修复 F10）
         if math.isinf(hi):
-            mask = dist_vals >= lo
+            mask = dist_vals > lo
         elif lo == 0.0:
             mask = (dist_vals >= lo) & (dist_vals <= hi)
         else:
@@ -441,12 +502,22 @@ def evaluate_distance_bins(
 
     rows = []
     for scope_name, sub_df in scopes:
+        if len(sub_df) > 0:
+            gene_cand_counts = sub_df.groupby("gene", sort=False).size()
+            max_cand_per_gene = int(gene_cand_counts.max())
+            frac_le_topk = float((gene_cand_counts <= int(top_k)).mean())
+        else:
+            max_cand_per_gene = 0
+            frac_le_topk = np.nan
+
         for method_name, score_col, signed_col in method_specs:
             if len(sub_df) == 0:
                 rows.append({
                     "distance_bin": scope_name,
                     "method": method_name,
                     "n_edges": 0,
+                    "max_candidates_per_gene": 0,
+                    "frac_genes_le_topk": np.nan,
                     "ref_n_genes": 0,
                     "ref_total_links": 0,
                     "ref_micro_precision": np.nan,
@@ -470,6 +541,8 @@ def evaluate_distance_bins(
                 "distance_bin": scope_name,
                 "method": method_name,
                 "n_edges": int(len(sub_df)),
+                "max_candidates_per_gene": max_cand_per_gene,
+                "frac_genes_le_topk": frac_le_topk,
                 "ref_n_genes": summ.get("ref_n_genes"),
                 "ref_total_links": summ.get("ref_total_links"),
                 "ref_micro_precision": summ.get("ref_micro_precision"),
@@ -562,13 +635,20 @@ def plot_lobo_summary(per_fold_df: pd.DataFrame, dist_bins_df: pd.DataFrame, out
             ("Stage 2 E3c", "e3c_mean_gene_pearson", "#F58518"),
             ("Global-Only PeakVI", "global_only_mean_gene_pearson", "#54A24B"),
         ]
+        plotted_vals = []
         for idx_s, (name, col, color) in enumerate(series):
             if col in per_fold_df.columns:
                 vals = pd.to_numeric(per_fold_df[col], errors="coerce").fillna(0.0).to_numpy()
+                plotted_vals.append(vals)
                 ax.bar(x + (idx_s - 1) * width, vals, width=width, label=name, color=color, alpha=0.9)
         ax.set_xticks(x)
         ax.set_xticklabels(labels, rotation=30, ha="right", fontsize=8)
-        ax.set_ylim(0.0, 1.0)
+        # 保留负值区间而不强行在 0.0 截断（修复 F15）
+        min_v = float(np.min(np.concatenate(plotted_vals))) if plotted_vals else 0.0
+        y_lo = max(-1.05, min_v - 0.08) if min_v < 0.0 else 0.0
+        if min_v < 0.0:
+            ax.axhline(0.0, color="#333333", linewidth=0.8, alpha=0.6)
+        ax.set_ylim(y_lo, 1.0)
         ax.legend(fontsize=8, frameon=False)
     ax.set_title("A. Blind-Batch Gene Pearson", fontsize=10, fontweight="bold")
     ax.set_ylabel("Mean Gene Pearson r")
@@ -694,10 +774,11 @@ def render_lobo_report(
 
     lines.extend([
         "",
-        "## 三、关键反幻觉判读指引",
-        "1. **看跨样本稳健性**：对比全数据集随机切分（`E3c`: `Gene r = 0.7917`, `gpu_pred_cor Micro = 85.44%`, `native_cis Micro = 81.53%`）与各盲测折均值及最差折（Min），若未出现断崖崩塌即说明模型抓住了跨样本共有调控规律。",
-        "2. **看局部 vs 全局贡献**：比较 `E3c` 与 `Global-Only` 的表达 `Gene r` 和选峰 `Ref Micro P@K`，以及 `Stage 1 (零 PeakVI)` 的独立跨批次表现，可剥离“纯细胞类型共变”与“真实局部顺式调控”。",
-        "3. **看远端增强子区间 (`20_250kb`)**：确认 `e3c_gpu_pred_cor` 与 `stage1_native_cis` 在 `20_250kb` 区间仍显著超越 `distance_baseline`，排除模型靠“离 TSS 近”偷懒的幻觉。",
+        "## 三、口径边界与防误读说明（F04 / F07 / F08 / F09）",
+        "1. **禁止混淆历史对照（F04）**：本报告不硬编码任何来自旧随机细胞切分的常数；若需与历史实验对照，须单独注明数据版本、细胞数与切分方式差异。",
+        "2. **小候选距离分组 Top-30 退化提醒（F07）**：`0_2kb`（最多约 5 个候选/基因）与 `2_20kb`（最多约 18 个候选/基因）的每基因候选峰数均小于 `top_k=30`，此时 `Top-30` 会选中全部有效候选，因此这两个分组的 `Top-30` 接近 100% 不构成排序区分度证据，应看 `20_250kb` 与全候选动态 `K` 指标。",
+        "3. **重复评分与动态 `K` 口径（F08 / F09）**：`stage1_native_cis` 与 `e3c_native_cis` 对应同一套冻结基础顺式参数，非两个独立模型；`Ref Micro / Macro P@K` 基于测试侧 `|ρ| >= 0.10` 的动态 `K` 且排除 `K=0` 基因。",
+        "4. **局部 vs 全局贡献**：需结合 `Stage 1 (零 PeakVI)`、`E3c`、`Global-Only` 与简单表达基线/置乱对照共同判读，不能把联合无监督表征的关联匹配直接等同于因果调控发现。",
         "",
     ])
     return "\n".join(lines)
@@ -1123,7 +1204,7 @@ def run_single_fold(
             sched1.step()
 
             if epoch % base_cfg.VAL_EVERY == 0 or epoch == s1_epochs:
-                val_recon, val_cis_s, _, _, _ = evaluate_split_e3(
+                val_recon, val_cis_proxy, _, _, _ = evaluate_split_e3(
                     model, fold_data, "val", base_cfg.EVAL_BATCH_SIZE,
                     use_global=False, use_context_gate=False, use_amp=use_amp,
                 )
@@ -1132,12 +1213,12 @@ def run_single_fold(
                     save_e3_checkpoint(model, fold_data, ckpt_p, extra={"stage": 1, "epoch": epoch})
                     stage1_records.append({
                         "epoch": epoch,
-                        "val_cis_spearman": val_cis_s,
+                        "val_cis_rank_proxy": val_cis_proxy,
                         "val_recon": val_recon,
                         "path": str(ckpt_p),
                     })
 
-        best_s1 = max(stage1_records, key=lambda r: (r["val_cis_spearman"], -r["val_recon"], -r["epoch"]))
+        best_s1 = max(stage1_records, key=lambda r: (r["val_cis_rank_proxy"], -r["val_recon"], -r["epoch"]))
         s1_ckpt = torch.load(best_s1["path"], map_location="cpu", weights_only=True)
         model = load_e3_checkpoint(s1_ckpt, fold_data)
 
@@ -1425,20 +1506,54 @@ def run_lobo_foreground(args) -> Path:
         )
         target_fold_indices = _parse_fold_selection(args.folds, splits)
 
+        base_cfg = make_variant_config(
+            "E3c", baseline_dir=args.baseline_dir, rna_path=args.rna,
+            atac_path=args.atac, output_root=args.output_root,
+            snap_cache_dir=args.snap_cache_dir, device=str(device),
+        )
+        base_cfg.SEED = int(args.seed)
+        if args.epochs_s1 is not None:
+            base_cfg.STAGE1_EPOCHS = int(args.epochs_s1)
+        if args.epochs_s2 is not None:
+            base_cfg.STAGE2_EPOCHS = int(args.epochs_s2)
+        if args.batch_size is not None:
+            base_cfg.BATCH_SIZE = int(args.batch_size)
+        if args.eval_batch_size is not None:
+            base_cfg.EVAL_BATCH_SIZE = int(args.eval_batch_size)
+        if args.bootstrap_repeats is not None:
+            base_cfg.BOOTSTRAP_REPEATS = int(args.bootstrap_repeats)
+
+        current_fp = build_resume_fingerprint(
+            batch_key=host.batch_info["batch_key"],
+            batches=host.batch_info["batches"],
+            n_cells=len(host.cells),
+            cand_sha256=host.cand_sha256,
+            val_mode=args.val_mode,
+            val_frac=args.val_frac,
+            gold_engine=args.gold_engine,
+            skip_global_only=bool(args.skip_global_only),
+            seed=int(args.seed),
+            stage1_epochs=int(base_cfg.STAGE1_EPOCHS),
+            stage2_epochs=int(base_cfg.STAGE2_EPOCHS),
+            batch_size=int(base_cfg.BATCH_SIZE),
+            rna_target_source=str(host.metadata.get("rna_target_source", "")),
+        )
+
         if args.resume_dir is not None:
             run_dir = Path(args.resume_dir)
             if not run_dir.is_dir():
                 raise FileNotFoundError(f"--resume-dir 不存在: {run_dir}")
             manifest_path = run_dir / "lobo_manifest.json"
-            if manifest_path.is_file():
-                prev = json.loads(manifest_path.read_text(encoding="utf-8"))
-                if prev.get("batch_key") != host.batch_info["batch_key"] or prev.get("val_mode") != args.val_mode:
-                    raise ValueError("断点续跑目录的 batch_key / val_mode 与当前参数不一致")
+            if not manifest_path.is_file():
+                raise FileNotFoundError(f"断点续跑目录缺少 lobo_manifest.json: {manifest_path}")
+            prev = json.loads(manifest_path.read_text(encoding="utf-8"))
+            validate_resume_fingerprint(prev, current_fp)
         else:
             stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f_UTC")
             run_dir = Path(args.output_root) / f"lobo_{stamp}"
             run_dir.mkdir(parents=True, exist_ok=False)
 
+        base_cfg.OUTPUT_ROOT = run_dir
         run_meta = {
             "status": "running",
             "batch_key": host.batch_info["batch_key"],
@@ -1454,25 +1569,9 @@ def run_lobo_foreground(args) -> Path:
             "epochs_s1": args.epochs_s1,
             "epochs_s2": args.epochs_s2,
             "device": str(device),
+            "experiment_fingerprint": current_fp,
         }
         save_json_safe(run_meta, run_dir / "lobo_manifest.json")
-
-        base_cfg = make_variant_config(
-            "E3c", baseline_dir=args.baseline_dir, rna_path=args.rna,
-            atac_path=args.atac, output_root=run_dir,
-            snap_cache_dir=args.snap_cache_dir, device=str(device),
-        )
-        base_cfg.SEED = int(args.seed)
-        if args.epochs_s1 is not None:
-            base_cfg.STAGE1_EPOCHS = int(args.epochs_s1)
-        if args.epochs_s2 is not None:
-            base_cfg.STAGE2_EPOCHS = int(args.epochs_s2)
-        if args.batch_size is not None:
-            base_cfg.BATCH_SIZE = int(args.batch_size)
-        if args.eval_batch_size is not None:
-            base_cfg.EVAL_BATCH_SIZE = int(args.eval_batch_size)
-        if args.bootstrap_repeats is not None:
-            base_cfg.BOOTSTRAP_REPEATS = int(args.bootstrap_repeats)
 
         fold_summaries = []
         dist_frames = []

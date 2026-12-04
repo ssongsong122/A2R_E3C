@@ -5,7 +5,7 @@
 1. **极致提速，充分压榨 8C CPU / 64GB RAM / 24GB RTX 4090 性能**：
    - 将 `train` / `val` / `test` 稀疏 ATAC CSR 矩阵、`PeakVI` 全局潜变量、干净 `scale_log1p` RNA target 及 `train` 秩标准化目标一次性全部常驻 GPU 显存（总计 < 1.6 GB）；
    - 通过 `peak -> edge` 静态查表与非零边 `index_add_` 彻底消除 CPU→GPU 批次拷贝和稀疏转稠密瓶颈，配合 `BF16` 混合精度与大 Batch (`1024`)，将单轮训练从 ~127 秒压降至数秒级别；
-   - 新增精确 GPU 向量化 Spearman 推理层（`gpu_fast_spearman_scores`），全量 Test 集仅需 < 0.5 秒（比 SnapATAC2 提速上百倍）。
+   - 新增 GPU 向量化 Spearman 推理层（`gpu_fast_spearman_scores`）：在旧 8-batch 测试集历史实测中端到端推理约 `6.39 s`（包含前向推理 `~0.09 s`），相对 `SnapATAC2` (`~90.32 s`) 提速约 `~14×`；其中 `fixed-PeakVI` 局部顺式删除（`compute_exact_local_deletion_sparse`）约 `0.04 s`（修复 N06 口径）。
 2. **从模型架构本身拉高纯深度模型选峰准确率**：
    - **方差归一化稀疏输入** + **高比例随机 Peak Dropout (`p=0.70`)**：打破 128 个候选峰共线性竞争与正负权重抵消，迫使模型从“偏效应”对齐到真实边际调控贡献；
    - **顺式秩对齐监督（纯 RNA 秩 z-score）**：直接对齐相关性所关心的跨细胞相对排序；

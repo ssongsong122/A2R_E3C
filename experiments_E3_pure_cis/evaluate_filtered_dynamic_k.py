@@ -78,13 +78,17 @@ def _binary_auroc_auprc(scores: np.ndarray, y_true: np.ndarray):
     r = rankdata(vals, method="average")
     auroc = float((r[y].sum() - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg))
 
-    # AUPRC (Average Precision): 按得分降序排列
+    # AUPRC (Average Precision): 按唯一阈值合并相同得分，确保与行序无关（对齐 sklearn average_precision_score，修复 N03）
     order = np.argsort(-vals, kind="mergesort")
+    vals_sorted = vals[order]
     y_sorted = y[order].astype(np.float64)
-    tp_cum = np.cumsum(y_sorted)
-    ranks = np.arange(1, len(y_sorted) + 1, dtype=np.float64)
-    prec_at_pos = (tp_cum / ranks)[y_sorted > 0]
-    auprc = float(prec_at_pos.mean()) if len(prec_at_pos) > 0 else np.nan
+    distinct_mask = np.r_[np.diff(vals_sorted) != 0.0, True]
+    tps = np.cumsum(y_sorted)[distinct_mask]
+    ranks_distinct = np.nonzero(distinct_mask)[0].astype(np.float64) + 1.0
+    precisions = tps / ranks_distinct
+    recalls = tps / float(n_pos)
+    recall_deltas = np.diff(np.r_[0.0, recalls])
+    auprc = float(np.sum(recall_deltas * precisions))
     return auroc, auprc
 
 

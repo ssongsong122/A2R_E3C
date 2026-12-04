@@ -107,11 +107,11 @@ def evaluate_split_e3(model: FastSparseCisA2R, dataset: SparseGPUDataset, split_
     rank_cat = torch.cat(rank_preds, dim=0)
     y_true = sp.target.cpu().numpy()
 
-    # 计算 val 上与真实 RNA 秩的一致性（100% 仅用真实 RNA，不碰任何 SnapATAC2 分数）
-    val_cis_spear = np.nan
+    # 计算 val 上预测 rank_pred 与真实 RNA 秩目标的 Pearson 代理相关系数（注：预测侧未再取秩，非双侧严格 Spearman；修复 N04 命名）
+    val_cis_rank_proxy = np.nan
     if split_name == "val":
-        val_cis_spear = float(1.0 - pearson_loss(rank_cat, dataset.val_target_rank_t, dim=0).item())
-    return loss_sum / max(n_cells, 1), val_cis_spear, y_pred, y_local, y_true
+        val_cis_rank_proxy = float(1.0 - pearson_loss(rank_cat, dataset.val_target_rank_t, dim=0).item())
+    return loss_sum / max(n_cells, 1), val_cis_rank_proxy, y_pred, y_local, y_true
 
 
 def run_e3_variant(cfg, shared_data: SparseGPUDataset | None = None):
@@ -229,11 +229,11 @@ def run_e3_variant(cfg, shared_data: SparseGPUDataset | None = None):
                 "stage": 1, "epoch": epoch, "epoch_seconds": ep_sec,
                 "train_loss": totals[0] / seen, "train_recon": totals[1] / seen,
                 "train_rank_corr_loss": totals[2] / seen, "train_gene_corr_loss": totals[3] / seen,
-                "val_recon": None, "val_cis_spearman": None, "val_full_gene_pearson": None,
+                "val_recon": None, "val_cis_rank_proxy": None, "val_full_gene_pearson": None,
                 "diag_val_native_ref_micro": None, "diag_val_top30_macro": None,
             }
             if epoch % cfg.VAL_EVERY == 0 or epoch == cfg.STAGE1_EPOCHS:
-                val_recon, val_cis_s, val_pred, _, val_true = evaluate_split_e3(
+                val_recon, val_cis_proxy, val_pred, _, val_true = evaluate_split_e3(
                     model, data, "val", cfg.EVAL_BATCH_SIZE, use_global=False, use_context_gate=False, use_amp=use_amp
                 )
                 _, r_sum = compute_gene_cell_metrics(val_true, val_pred, data.genes)
@@ -245,7 +245,7 @@ def run_e3_variant(cfg, shared_data: SparseGPUDataset | None = None):
                 )
                 row.update(
                     val_recon=val_recon,
-                    val_cis_spearman=val_cis_s,
+                    val_cis_rank_proxy=val_cis_proxy,
                     val_full_gene_pearson=r_sum["mean_gene_pearson"],
                     diag_val_native_ref_micro=diag_m["ref_micro_precision"],
                     diag_val_top30_macro=diag_m["top_macro_precision"],
@@ -254,23 +254,28 @@ def run_e3_variant(cfg, shared_data: SparseGPUDataset | None = None):
                     ckpt_p = run_dir / "checkpoints" / f"stage1_ep{epoch:03d}.pt"
                     save_e3_checkpoint(model, data, ckpt_p, extra={"stage": 1, "epoch": epoch})
                     stage1_records.append({
-                        "epoch": epoch, "val_cis_spearman": val_cis_s,
+                        "epoch": epoch, "val_cis_rank_proxy": val_cis_proxy,
                         "val_recon": val_recon, "path": str(ckpt_p),
                     })
             history.append(row)
             pd.DataFrame(history).to_csv(run_dir / "training_history.csv", index=False)
             print(
                 f"[{cfg.VARIANT} S1 ep={epoch:02d}] loss={row['train_loss']:.4f} recon={row['train_recon']:.4f} | "
-                f"val_cis_sp={row['val_cis_spearman']} val_r={row['val_full_gene_pearson']} "
+                f"val_cis_proxy={row['val_cis_rank_proxy']} val_r={row['val_full_gene_pearson']} "
                 f"(diag_ref_micro={row['diag_val_native_ref_micro']}) [{ep_sec:.2f}s]",
                 flush=True,
             )
 
-        # 严格只按纯 RNA 指标 val_cis_spearman 选阶段 1 最优 Cis 模型（零 Snap 参与）
-        best_s1 = max(stage1_records, key=lambda r: (r["val_cis_spearman"], -r["val_recon"], -r["epoch"]))
+        # 严格只按纯 RNA 秩代理指标 val_cis_rank_proxy 选阶段 1 最优 Cis 模型（零 Snap 参与）
+        best_s1 = max(stage1_records, key=lambda r: (r["val_cis_rank_proxy"], -r["val_recon"], -r["epoch"]))
         s1_ckpt = torch.load(best_s1["path"], map_location="cpu", weights_only=True)
         model = load_e3_checkpoint(s1_ckpt, data)
-        selected_info = {"stage": 1, "selected_s1_epoch": best_s1["epoch"], "selected_s2_epoch": None}
+        selected_info = {
+            "stage": 1,
+            "selected_s1_epoch": best_s1["epoch"],
+            "best_s1_val_cis_rank_proxy": float(best_s1["val_cis_rank_proxy"]),
+            "selected_s2_epoch": None,
+        }
 
         # ======================================================================
         # Stage 2（可选）：严格冻结基础顺式参数，仅用 PeakVI 全局残差 + 可选门控拟合表达残差
@@ -319,7 +324,7 @@ def run_e3_variant(cfg, shared_data: SparseGPUDataset | None = None):
                     "stage": 2, "epoch": global_ep, "epoch_seconds": ep_sec,
                     "train_loss": totals[0] / seen, "train_recon": totals[1] / seen,
                     "train_rank_corr_loss": 0.0, "train_gene_corr_loss": None,
-                    "val_recon": None, "val_cis_spearman": best_s1["val_cis_spearman"],
+                    "val_recon": None, "val_cis_rank_proxy": None,
                     "val_full_gene_pearson": None, "diag_val_native_ref_micro": None, "diag_val_top30_macro": None,
                 }
                 if ep2 % cfg.VAL_EVERY == 0 or ep2 == cfg.STAGE2_EPOCHS:
@@ -433,7 +438,7 @@ def run_e3_variant(cfg, shared_data: SparseGPUDataset | None = None):
         report = [
             f"# {cfg.VARIANT} 严格零 SnapATAC2 标签实验报告",
             "",
-            f"- 模型选模：Stage 1 epoch={selected_info['selected_s1_epoch']} (仅按 val_cis_spearman)，Stage 2 epoch={selected_info['selected_s2_epoch']} (仅按 val_full_gene_pearson)",
+            f"- 模型选模：Stage 1 epoch={selected_info['selected_s1_epoch']} (仅按 val_cis_rank_proxy = {selected_info.get('best_s1_val_cis_rank_proxy'):.4f})，Stage 2 epoch={selected_info['selected_s2_epoch']} (仅按 val_full_gene_pearson)",
             f"- 总耗时：{timings['total_train_and_eval_seconds']:.1f}s | GPU 前向预测表达：{infer_expr_sec:.2f}s | exact_local_deletion：{del_sec:.2f}s | GPU pred_cor 端到端：{timings['end_to_end_gpu_pred_cor_seconds']:.2f}s",
             f"- Test 表达重构：mean gene Pearson = **{test_recon_sum['mean_gene_pearson']:.4f}** (med={test_recon_sum['median_gene_pearson']:.4f}) | mean gene Spearman = **{test_recon_sum['mean_gene_spearman']:.4f}** | mean cell Pearson = **{test_recon_sum['mean_cell_pearson']:.4f}**",
             "",

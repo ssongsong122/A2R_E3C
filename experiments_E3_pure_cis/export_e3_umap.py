@@ -335,7 +335,9 @@ def main():
         obs_test, id_to_symbol, symbol_to_id = load_rna_metadata_lightweight(rna_path, test_cells, data.genes)
 
         # ==================================================================
-        # 1. 视角 A：严格无泄露参考空间（仅基于真实 Train Fit Scaler/PCA -> Test 真实 RNA UMAP）
+        # 1. 视角 A：回顾性投射对齐至真实 Test RNA 参考空间
+        #    说明：PCA/Scaler 仅在 Train RNA 拟合；但 KNN 投射与聚类标签依托真实 Test RNA 流形建立，
+        #    仅作回顾性亚型定位可视化，不等同于脱离目标 RNA 的前瞻新细胞独立部署验证（修复 N05）。
         # ==================================================================
         train_var = y_true_train.var(axis=0)
         ref_gene_mask = train_var > 1e-8
@@ -742,8 +744,8 @@ def main():
             "",
             "| 评估视角 | 核心含义 | 核心指标 |",
             "|---|---|---|",
-            f"| 视角 A：投射至真实 RNA 参考流形（防泄露 Train PCA） | 预测表达落在真实空间同一亚群区域的准确度 | 标签迁移准确率 = **`{proj_acc*100:.2f}%`**, ARI = **`{proj_ari:.4f}`**, NMI = **`{proj_nmi:.4f}`**, 中位空间偏移 = `{np.median(proj_umap_dist):.3f}` |",
-            f"| 视角 B：预测 RNA 完全独立自建 UMAP | 不依赖真实坐标，独立检验预测表达自身群体结构 | 独立聚类 vs 真实聚类 ARI = **`{self_ari:.4f}`**, NMI = **`{self_nmi:.4f}`**（独立发现 `{len(self_cats)}` 群 vs 真实 `{len(true_cats)}` 群） |",
+            f"| 视角 A：回顾性投射至真实 Test RNA 参考流形（PCA 仅 Train 拟合；KNN 依托真实 Test 参考） | 给定真实 Test RNA 参考空间下的回顾性邻域对齐情况（标签为无监督聚类簇，非人工细胞类型注释；非前瞻独立部署指标） | 标签迁移准确率 = **`{proj_acc*100:.2f}%`**, ARI = **`{proj_ari:.4f}`**, NMI = **`{proj_nmi:.4f}`**, 中位空间偏移 = `{np.median(proj_umap_dist):.3f}` |",
+            f"| 视角 B：预测 RNA 完全独立自建 UMAP | 不依赖真实 Test 坐标，独立检验预测表达自身流形结构与无监督聚类一致性 | 独立聚类 vs 真实聚类 ARI = **`{self_ari:.4f}`**, NMI = **`{self_nmi:.4f}`**（独立发现 `{len(self_cats)}` 群 vs 真实 `{len(true_cats)}` 群） |",
             "",
             "## 输出图表说明",
             "",
