@@ -267,6 +267,116 @@ class TestAuditRegressions(unittest.TestCase):
         self.assertIn("panel_a", captured_ylim)
         self.assertLess(float(captured_ylim["panel_a"][0]), -0.25)
 
+    def test_within_batch_split_stratified_zero_leakage(self):
+        labels = np.array(["AK01"] * 30 + ["SCC01"] * 40 + ["AK04"] * 30, dtype=object)
+        splits = rlv.build_within_batch_split(labels, val_frac=0.1, test_frac=0.1, seed=42)
+        self.assertEqual(len(splits), 1)
+        sp = splits[0]
+        self.assertEqual(sp["test_batch"], "within_batch_stratified_test")
+        tr, va, te = sp["train_idx"], sp["val_idx"], sp["test_idx"]
+        self.assertEqual(len(set(tr) & set(va)), 0)
+        self.assertEqual(len(set(tr) & set(te)), 0)
+        self.assertEqual(len(set(va) & set(te)), 0)
+        self.assertTrue(np.array_equal(np.sort(np.concatenate([tr, va, te])), np.arange(len(labels))))
+        # 每个 batch 在 train / val / test 中均必须出现
+        for b in ("AK01", "SCC01", "AK04"):
+            self.assertIn(b, set(labels[tr]))
+            self.assertIn(b, set(labels[va]))
+            self.assertIn(b, set(labels[te]))
+
+    def test_stratified_train_eval_subset_determinism(self):
+        labels = np.array(["AK01"] * 50 + ["SCC01"] * 100 + ["AK04"] * 50, dtype=object)
+        train_idx = np.arange(200, dtype=np.int64)
+        l1, g1 = rlv.select_stratified_train_eval_indices(train_idx, labels, max_cells=40, seed=42)
+        l2, g2 = rlv.select_stratified_train_eval_indices(train_idx, labels, max_cells=40, seed=42)
+        self.assertEqual(len(l1), 40)
+        self.assertTrue(np.array_equal(l1, l2))
+        self.assertTrue(np.array_equal(g1, g2))
+        self.assertTrue(np.array_equal(train_idx[l1], g1))
+        # 验证抽样保持各 batch 大致比例 (10 : 20 : 10)
+        sampled_batches = pd.Series(labels[g1]).value_counts().to_dict()
+        self.assertEqual(sampled_batches, {"AK01": 10, "SCC01": 20, "AK04": 10})
+
+        # 不超过 max_cells 时返回全集
+        l_all, g_all = rlv.select_stratified_train_eval_indices(train_idx, labels, max_cells=500, seed=42)
+        self.assertTrue(np.array_equal(g_all, train_idx))
+        self.assertEqual(len(l_all), 200)
+
+    def test_train_shuffle_permutation_global_and_within_batch(self):
+        labels = np.array(["AK01"] * 15 + ["SCC01"] * 15 + ["AK04"] * 10, dtype=object)
+        train_idx = np.arange(len(labels), dtype=np.int64)
+
+        p_none = rlv.build_train_shuffle_permutation(train_idx, labels, mode="none", seed=42)
+        self.assertTrue(np.array_equal(p_none, train_idx))
+
+        p_glob = rlv.build_train_shuffle_permutation(train_idx, labels, mode="global", seed=42)
+        self.assertFalse(np.array_equal(p_glob, train_idx))
+        self.assertTrue(np.array_equal(np.sort(p_glob), train_idx))
+
+        p_wb = rlv.build_train_shuffle_permutation(train_idx, labels, mode="within_batch", seed=42)
+        self.assertFalse(np.array_equal(p_wb, train_idx))
+        self.assertTrue(np.array_equal(np.sort(p_wb), train_idx))
+        # 批内打乱必须严格保持每个细胞的批次归属不变
+        self.assertTrue(np.array_equal(labels[p_wb], labels))
+
+    def test_detailed_gene_metrics_and_train_mean_baseline_nan_status(self):
+        rng = np.random.default_rng(7)
+        yt = rng.normal(1.0, 0.5, size=(40, 3)).astype(np.float32)
+        yt[:, 2] = 0.25  # 常数真值基因
+        genes = ["G0", "G1", "G2"]
+
+        # 常数训练集均值基线预测：方差为 0，Pearson 与 Spearman 必须全为 NaN，status='constant_prediction'
+        mean_pred = np.broadcast_to(yt.mean(axis=0, keepdims=True), yt.shape).copy()
+        df_mean, sum_mean = rlv.compute_detailed_gene_split_metrics(yt, mean_pred, genes)
+        self.assertTrue(df_mean["pearson"].isna().all())
+        self.assertTrue(df_mean["spearman"].isna().all())
+        self.assertTrue((df_mean["status"] == "constant_prediction").all())
+        self.assertIsNone(sum_mean["mean_gene_pearson"])
+        self.assertEqual(sum_mean["n_defined_gene_pearson"], 0)
+
+        # 线性加噪预测：G0/G1 应为 ok 且 Pearson > 0.8，G2 应为 constant_true
+        noisy_pred = yt + rng.normal(0.0, 0.05, size=yt.shape)
+        noisy_pred[:, 2] = yt[:, 2] + rng.normal(0.0, 0.05, size=40)
+        df_ok, sum_ok = rlv.compute_detailed_gene_split_metrics(yt, noisy_pred, genes)
+        self.assertEqual(df_ok.loc[0, "status"], "ok")
+        self.assertEqual(df_ok.loc[2, "status"], "constant_true")
+        self.assertGreater(float(df_ok.loc[0, "pearson"]), 0.95)
+        self.assertTrue(np.isnan(df_ok.loc[2, "pearson"]))
+        self.assertEqual(sum_ok["n_defined_gene_pearson"], 2)
+
+    def test_cli_audit_flags_and_resume_fingerprint_new_fields(self):
+        args = rlv.parse_args([
+            "--folds", "0",
+            "--split-scheme", "within_batch_new_cells",
+            "--split-seed", "42",
+            "--seed", "43",
+            "--rna-source", "counts",
+            "--rna-target-mode", "auto",
+            "--shuffle-train-pairing", "within_batch",
+            "--export-audit-artifacts",
+            "--train-eval-max-cells", "2048",
+        ])
+        self.assertEqual(args.split_scheme, "within_batch_new_cells")
+        self.assertEqual(args.split_seed, 42)
+        self.assertEqual(args.seed, 43)
+        self.assertEqual(args.rna_source, "counts")
+        self.assertEqual(args.shuffle_train_pairing, "within_batch")
+        self.assertTrue(args.export_audit_artifacts)
+        self.assertEqual(args.train_eval_max_cells, 2048)
+
+        fp1 = rlv.build_resume_fingerprint(
+            batch_key="batch", batches=["AK01", "AK04"], n_cells=100, cand_sha256="abc",
+            val_mode="stratified_cell", val_frac=0.1, gold_engine="snapatac2",
+            skip_global_only=False, seed=42, stage1_epochs=30, stage2_epochs=30,
+            batch_size=1024, rna_target_source="counts", split_scheme="lobo",
+            split_seed=42, rna_target_mode="scale_log1p", shuffle_train_pairing="none",
+            code_root=SUITE_ROOT,
+        )
+        fp2 = dict(fp1)
+        fp2["shuffle_train_pairing"] = "within_batch"
+        with self.assertRaises(ValueError):
+            rlv.validate_resume_fingerprint({"experiment_fingerprint": fp1}, fp2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

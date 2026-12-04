@@ -254,15 +254,22 @@ def build_resume_fingerprint(
     stage2_epochs: int,
     batch_size: int,
     rna_target_source: str,
+    split_scheme: str = "lobo",
+    split_seed: Optional[int] = None,
+    rna_target_mode: str = "auto",
+    shuffle_train_pairing: str = "none",
     code_root: Path = SUITE_ROOT,
 ) -> dict[str, Any]:
     """构建完整的实验身份指纹，防止 --resume-dir 静默混用不同数据/配置/代码的结果（修复 F11）。"""
+    eff_split_seed = int(seed if split_seed is None else split_seed)
     return {
-        "schema_version": 2,
+        "schema_version": 3,
         "batch_key": str(batch_key),
         "batches": [str(b) for b in batches],
         "n_cells": int(n_cells),
         "cand_sha256": str(cand_sha256),
+        "split_scheme": str(split_scheme),
+        "split_seed": eff_split_seed,
         "val_mode": str(val_mode),
         "val_frac": float(val_frac),
         "gold_engine": str(gold_engine),
@@ -272,6 +279,8 @@ def build_resume_fingerprint(
         "stage2_epochs": int(stage2_epochs),
         "batch_size": int(batch_size),
         "rna_target_source": str(rna_target_source),
+        "rna_target_mode": str(rna_target_mode),
+        "shuffle_train_pairing": str(shuffle_train_pairing),
         "code_sha256": _hash_code_files(code_root),
     }
 
@@ -466,6 +475,223 @@ def build_lobo_splits(
             "test_idx": test_idx,
         })
     return splits
+
+
+def build_within_batch_split(
+    batch_labels: np.ndarray,
+    val_frac: float = 0.10,
+    test_frac: float = 0.10,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """在同一队列各批次内部分层抽取 val/test，构造同批次留出新细胞（C03/C04）划分。"""
+    if not (0.0 < val_frac < 0.5) or not (0.0 < test_frac < 0.5) or (val_frac + test_frac >= 0.9):
+        raise ValueError(f"val_frac={val_frac}, test_frac={test_frac} 不合法")
+    batch_arr = np.asarray(batch_labels, dtype=object)
+    n_cells = len(batch_arr)
+    batches = sorted(set(batch_arr.tolist()))
+    if len(batches) == 0 or n_cells == 0:
+        raise ValueError("batch_labels 不能为空")
+
+    rng = np.random.default_rng(int(seed))
+    train_parts, val_parts, test_parts = [], [], []
+    for b in batches:
+        b_idx = np.flatnonzero(batch_arr == b).astype(np.int64)
+        perm = rng.permutation(b_idx)
+        n_b = len(perm)
+        if n_b < 3:
+            raise ValueError(f"批次 {b!r} 细胞数={n_b} < 3，无法划分 train/val/test")
+        n_te = max(1, int(round(n_b * test_frac)))
+        n_va = max(1, int(round(n_b * val_frac)))
+        while n_te + n_va >= n_b:
+            if n_te >= n_va and n_te > 1:
+                n_te -= 1
+            elif n_va > 1:
+                n_va -= 1
+            else:
+                break
+        test_parts.append(perm[:n_te])
+        val_parts.append(perm[n_te:n_te + n_va])
+        train_parts.append(perm[n_te + n_va:])
+
+    train_idx = np.sort(np.concatenate(train_parts)).astype(np.int64)
+    val_idx = np.sort(np.concatenate(val_parts)).astype(np.int64)
+    test_idx = np.sort(np.concatenate(test_parts)).astype(np.int64)
+    assert len(train_idx) > 0 and len(val_idx) > 0 and len(test_idx) > 0
+    assert len(set(train_idx.tolist()) & set(val_idx.tolist())) == 0
+    assert len(set(train_idx.tolist()) & set(test_idx.tolist())) == 0
+    assert len(set(val_idx.tolist()) & set(test_idx.tolist())) == 0
+    assert np.array_equal(np.sort(np.concatenate([train_idx, val_idx, test_idx])), np.arange(n_cells))
+
+    return [{
+        "fold_index": 0,
+        "test_batch": "within_batch_stratified_test",
+        "val_batch": None,
+        "train_idx": train_idx,
+        "val_idx": val_idx,
+        "test_idx": test_idx,
+    }]
+
+
+def select_stratified_train_eval_indices(
+    train_idx: np.ndarray,
+    batch_labels: np.ndarray,
+    max_cells: int = 4096,
+    seed: int = 42,
+) -> tuple[np.ndarray, np.ndarray]:
+    """仅从 train_idx 中按批次比例确定性抽样固定训练评估子集，返回 (local_pos, global_idx)。"""
+    tr = np.asarray(train_idx, dtype=np.int64)
+    n_tr = len(tr)
+    if max_cells <= 0 or n_tr <= int(max_cells):
+        local = np.arange(n_tr, dtype=np.int64)
+        return local, tr.copy()
+
+    batch_arr = np.asarray(batch_labels, dtype=object)
+    tr_batches = batch_arr[tr]
+    uniq = sorted(set(tr_batches.tolist()))
+    pos_by_b = {b: np.flatnonzero(tr_batches == b).astype(np.int64) for b in uniq}
+
+    # 最大余额法按比例分配各批次抽样数量，总计严格等于 max_cells
+    target = int(max_cells)
+    exact = {b: (len(pos_by_b[b]) * target) / float(n_tr) for b in uniq}
+    counts = {b: min(len(pos_by_b[b]), int(math.floor(exact[b]))) for b in uniq}
+    # 尽量保障每个训练批至少 1 个细胞
+    for b in uniq:
+        if counts[b] == 0 and sum(counts.values()) < target:
+            counts[b] = 1
+    rem = target - sum(counts.values())
+    if rem > 0:
+        order = sorted(uniq, key=lambda b: (exact[b] - counts[b], len(pos_by_b[b])), reverse=True)
+        for b in order:
+            if rem <= 0:
+                break
+            if counts[b] < len(pos_by_b[b]):
+                counts[b] += 1
+                rem -= 1
+
+    rng = np.random.default_rng(int(seed))
+    picked = []
+    for b in uniq:
+        k = counts[b]
+        if k > 0:
+            perm = rng.permutation(pos_by_b[b])
+            picked.append(perm[:k])
+    local = np.sort(np.concatenate(picked)).astype(np.int64)
+    return local, tr[local]
+
+
+def build_train_shuffle_permutation(
+    train_idx: np.ndarray,
+    batch_labels: np.ndarray,
+    mode: str = "none",
+    seed: int = 42,
+) -> np.ndarray:
+    """生成仅作用于训练集的 ATAC-RNA 配对打乱局部置换（C06 负对照）。"""
+    if mode not in {"none", "global", "within_batch"}:
+        raise ValueError(f"不支持的 shuffle_train_pairing: {mode!r}")
+    tr = np.asarray(train_idx, dtype=np.int64)
+    n = len(tr)
+    if mode == "none" or n < 2:
+        return np.arange(n, dtype=np.int64)
+
+    rng = np.random.default_rng(int(seed) + 99991)
+    if mode == "global":
+        perm = rng.permutation(n).astype(np.int64)
+        if np.array_equal(perm, np.arange(n, dtype=np.int64)):
+            perm[0], perm[1] = perm[1], perm[0]
+        return perm
+
+    batch_arr = np.asarray(batch_labels, dtype=object)
+    tr_batches = batch_arr[tr]
+    perm = np.arange(n, dtype=np.int64)
+    for b in sorted(set(tr_batches.tolist())):
+        pos = np.flatnonzero(tr_batches == b).astype(np.int64)
+        if len(pos) >= 2:
+            shuf = rng.permutation(pos)
+            if np.array_equal(shuf, pos):
+                shuf[0], shuf[1] = shuf[1], shuf[0]
+            perm[pos] = shuf
+    assert np.array_equal(np.sort(perm), np.arange(n, dtype=np.int64))
+    return perm
+
+
+def compute_detailed_gene_split_metrics(y_true: np.ndarray, y_pred: np.ndarray, genes: list[str]) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """逐基因与逐细胞计算同口径可比指标（C01/C04）；常数预测的 Pearson/Spearman 严格置 NaN 并标记。"""
+    yt = np.asarray(y_true, dtype=np.float64)
+    yp = np.asarray(y_pred, dtype=np.float64)
+    n_cells, n_genes = yt.shape
+    if yp.shape != yt.shape or n_genes != len(genes):
+        raise ValueError(f"形状不匹配: yt={yt.shape}, yp={yp.shape}, len(genes)={len(genes)}")
+
+    true_mean = yt.mean(axis=0)
+    pred_mean = yp.mean(axis=0)
+    true_c = yt - true_mean[None, :]
+    pred_c = yp - pred_mean[None, :]
+    true_var = np.mean(true_c * true_c, axis=0)
+    pred_var = np.mean(pred_c * pred_c, axis=0)
+    detect_rate = np.mean(yt > 0.0, axis=0)
+    gene_mse = np.mean((yt - yp) ** 2, axis=0)
+
+    def _safe_pearson_cols(a: np.ndarray, b: np.ndarray):
+        ac = a - a.mean(axis=0, keepdims=True)
+        bc = b - b.mean(axis=0, keepdims=True)
+        sa = np.sqrt(np.mean(ac * ac, axis=0))
+        sb = np.sqrt(np.mean(bc * bc, axis=0))
+        valid = (sa > 1e-12) & (sb > 1e-12)
+        out = np.full(a.shape[1], np.nan, dtype=np.float64)
+        if np.any(valid):
+            denom = np.sqrt(np.sum(ac[:, valid] * ac[:, valid], axis=0) * np.sum(bc[:, valid] * bc[:, valid], axis=0))
+            out[valid] = np.sum(ac[:, valid] * bc[:, valid], axis=0) / np.maximum(denom, 1e-30)
+        return out
+
+    gene_pearson = _safe_pearson_cols(yt, yp)
+    rt = pd.DataFrame(yt).rank(axis=0, method="average").to_numpy(dtype=np.float64)
+    rp = pd.DataFrame(yp).rank(axis=0, method="average").to_numpy(dtype=np.float64)
+    gene_spearman = _safe_pearson_cols(rt, rp)
+    # 显式强制将方差 <= 1e-12 的常数预测或常数真值相关系数置 NaN
+    const_pred = pred_var <= 1e-12
+    const_true = true_var <= 1e-12
+    invalid_gene = const_pred | const_true
+    gene_pearson[invalid_gene] = np.nan
+    gene_spearman[invalid_gene] = np.nan
+
+    statuses = np.where(const_pred, "constant_prediction", np.where(const_true, "constant_true", "ok"))
+    gene_df = pd.DataFrame({
+        "gene": genes,
+        "n_cells": int(n_cells),
+        "true_mean": true_mean,
+        "true_var": true_var,
+        "pred_mean": pred_mean,
+        "pred_var": pred_var,
+        "detect_rate": detect_rate,
+        "pearson": gene_pearson,
+        "spearman": gene_spearman,
+        "mse": gene_mse,
+        "status": statuses,
+    })
+
+    cell_p = _safe_pearson_cols(yt.T, yp.T)
+    abs_err = np.abs(yt - yp)
+    smooth_l1 = float(np.mean(np.where(abs_err < 1.0, 0.5 * (abs_err ** 2), abs_err - 0.5)))
+
+    def _nanstat(arr: np.ndarray, fn) -> Optional[float]:
+        fin = arr[np.isfinite(arr)]
+        return float(fn(fin)) if len(fin) > 0 else None
+
+    summary = {
+        "n_cells": int(n_cells),
+        "n_genes": int(n_genes),
+        "n_defined_gene_pearson": int(np.isfinite(gene_pearson).sum()),
+        "n_defined_gene_spearman": int(np.isfinite(gene_spearman).sum()),
+        "mse": float(np.mean(gene_mse)),
+        "smooth_l1": smooth_l1,
+        "mean_gene_pearson": _nanstat(gene_pearson, np.mean),
+        "median_gene_pearson": _nanstat(gene_pearson, np.median),
+        "mean_gene_spearman": _nanstat(gene_spearman, np.mean),
+        "median_gene_spearman": _nanstat(gene_spearman, np.median),
+        "mean_cell_pearson": _nanstat(cell_p, np.mean),
+        "median_cell_pearson": _nanstat(cell_p, np.median),
+    }
+    return gene_df, summary
 
 
 def evaluate_distance_bins(
@@ -813,15 +1039,19 @@ class LoboSharedHostData:
         batch_key: Optional[str] = None,
         batch_source: str = "auto",
         global_embed_key: str = "X_peakvi",
+        rna_source_override: Optional[str] = None,
         rna_target_mode: str = "auto",
         rna_target_scale: float = 1e4,
         rna_target_clip_max: float = 10.0,
+        probe_raw_counts_layer: bool = False,
     ):
         require_runtime_dependencies()
         self.baseline_dir = Path(baseline_dir)
         self.rna_path = Path(rna_path)
         self.atac_path = Path(atac_path)
         self.device = torch.device(device)
+        self.rna_target_scale = float(rna_target_scale)
+        self.rna_target_clip_max = float(rna_target_clip_max)
 
         t0 = time.perf_counter()
         ckpt_path = self.baseline_dir / "model_for_attribution.pt"
@@ -833,6 +1063,13 @@ class LoboSharedHostData:
         self.candidates = pd.read_csv(cand_path, dtype={"gene": str, "peak": str, "chrom": str}, keep_default_na=False)
         assert ce3.sha256_file(cand_path) == self.metadata["candidate_csv_sha256"], "候选集 CSV 哈希不一致"
         self.cand_sha256 = self.metadata["candidate_csv_sha256"]
+
+        self.rna_source_used = str(rna_source_override).strip() if rna_source_override else str(self.metadata["rna_target_source"])
+        if self.rna_source_used == "counts" and str(rna_target_mode).lower() == "auto":
+            effective_rna_mode = "scale_log1p"
+        else:
+            effective_rna_mode = str(rna_target_mode)
+        self.rna_target_mode_requested = str(rna_target_mode)
 
         self.cells = list(self.metadata["barcodes"])
         self.genes = list(self.metadata["valid_genes"])
@@ -876,7 +1113,7 @@ class LoboSharedHostData:
         self.stack = ExitStack()
         try:
             self.atac_raw = ce3.MatrixFile(self.atac_path, self.metadata["atac_raw_counts_source"], self.stack)
-            self.rna_file = ce3.MatrixFile(self.rna_path, self.metadata["rna_target_source"], self.stack)
+            self.rna_file = ce3.MatrixFile(self.rna_path, self.rna_source_used, self.stack)
             assert list(self.atac_raw.var.index) == self.metadata["atac_var_names"]
             rows = np.asarray(self.metadata["atac_aligned_rows"], dtype=np.int64)
             assert list(self.atac_raw.obs.index[rows]) == self.cells
@@ -889,7 +1126,7 @@ class LoboSharedHostData:
             )
             print(
                 f"[LOBO Host] 批次列={self.batch_info['batch_key']!r} ({self.batch_info['source_used']}), "
-                f"共 {len(self.batch_info['batches'])} 批: {self.batch_info['counts']}",
+                f"RNA来源={self.rna_source_used!r}, 共 {len(self.batch_info['batches'])} 批: {self.batch_info['counts']}",
                 flush=True,
             )
 
@@ -903,14 +1140,43 @@ class LoboSharedHostData:
                 self.cells,
                 self.genes,
                 np.arange(len(self.cells), dtype=np.int64),
-                mode=rna_target_mode,
-                scale=rna_target_scale,
-                clip_max=rna_target_clip_max,
+                mode=effective_rna_mode,
+                scale=self.rna_target_scale,
+                clip_max=self.rna_target_clip_max,
             )
-            print(f"[LOBO Host] 共享宿主数据加载完成 ({time.perf_counter() - t0:.1f}s)", flush=True)
+            self.rna_target_mode_used = str(self.target_audit.get("selected_mode", effective_rna_mode))
+            if self.rna_source_used == "counts":
+                self.has_raw_counts_layer = True
+            elif probe_raw_counts_layer:
+                with h5py.File(self.rna_path, "r") as hf:
+                    self.has_raw_counts_layer = bool("layers" in hf and "counts" in hf["layers"])
+            else:
+                self.has_raw_counts_layer = False
+            print(
+                f"[LOBO Host] 共享宿主数据加载完成 ({time.perf_counter() - t0:.1f}s) | "
+                f"rna_target_mode={self.rna_target_mode_used} | has_raw_counts={self.has_raw_counts_layer}",
+                flush=True,
+            )
         except Exception:
             self.close()
             raise
+
+    def compute_raw_counts_cp10k_log1p(self, cells_sub: list[str]) -> Optional[np.ndarray]:
+        """独立读取 layers/counts 并按逐细胞 CP10K + log1p + clip 归一化（不覆盖原 scVI 目标）。"""
+        if not self.has_raw_counts_layer:
+            return None
+        with ExitStack() as st:
+            raw_f = ce3.MatrixFile(self.rna_path, "counts", st)
+            mat, _, _, _ = ce3.prepare_clean_rna_target(
+                raw_f,
+                list(cells_sub),
+                self.genes,
+                np.arange(len(cells_sub), dtype=np.int64),
+                mode="scale_log1p",
+                scale=self.rna_target_scale,
+                clip_max=self.rna_target_clip_max,
+            )
+        return mat
 
     def close(self):
         self.stack.close()
@@ -919,7 +1185,16 @@ class LoboSharedHostData:
 class FoldDatasetView:
     """与 SparseGPUDataset 接口完全兼容的单折视图；所有归一化与统计量均严格仅在 fold_train_idx 重算。"""
 
-    def __init__(self, host: LoboSharedHostData, split_spec: dict[str, Any], var_eps: float = 1e-3):
+    def __init__(
+        self,
+        host: LoboSharedHostData,
+        split_spec: dict[str, Any],
+        var_eps: float = 1e-3,
+        *,
+        shuffle_train_pairing: str = "none",
+        shuffle_seed: int = 42,
+        train_eval_max_cells: int = 4096,
+    ):
         self.host = host
         self.device = host.device
         self.metadata = host.metadata
@@ -946,6 +1221,13 @@ class FoldDatasetView:
         self.train_idx = split_spec["train_idx"]
         self.val_idx = split_spec["val_idx"]
         self.test_idx = split_spec["test_idx"]
+        self.shuffle_train_pairing = str(shuffle_train_pairing)
+        self.train_shuffle_perm = build_train_shuffle_permutation(
+            self.train_idx, host.batch_info["labels"], mode=self.shuffle_train_pairing, seed=int(shuffle_seed),
+        )
+        self.train_eval_local_idx, self.train_eval_global_idx = select_stratified_train_eval_indices(
+            self.train_idx, host.batch_info["labels"], max_cells=int(train_eval_max_cells), seed=int(shuffle_seed),
+        )
 
         # 严格仅在当前折 train_idx 上重算所有统计量
         pv_train = host.peakvi_all[self.train_idx].astype(np.float64)
@@ -962,13 +1244,14 @@ class FoldDatasetView:
         self.inv_std_t = torch.from_numpy(self.inv_std_np).to(self.device)
         self.edge_norm_factor_t = torch.from_numpy(self.edge_norm_factor_np).to(self.device)
 
-        train_block = host.target_all[self.train_idx].astype(np.float64)
+        train_target_mat = host.target_all[self.train_idx][self.train_shuffle_perm]
+        train_block = train_target_mat.astype(np.float64)
         self.train_gene_mean = train_block.mean(axis=0).astype(np.float32)
         self.train_gene_std = np.sqrt(
             np.maximum(np.mean(np.square(train_block), axis=0) - np.square(self.train_gene_mean.astype(np.float64)), 0.0)
         ).astype(np.float32)
 
-        train_rank_z = ce3.compute_rank_zscore_matrix(host.target_all[self.train_idx])
+        train_rank_z = ce3.compute_rank_zscore_matrix(train_target_mat)
         self.val_target_spearman = ce3.compute_rank_zscore_matrix(host.target_all[self.val_idx])
         self.val_target_rank_t = torch.from_numpy(self.val_target_spearman).to(self.device)
 
@@ -977,7 +1260,7 @@ class FoldDatasetView:
                 "train",
                 host.raw_csr[self.train_idx],
                 host.peakvi_all[self.train_idx],
-                host.target_all[self.train_idx],
+                train_target_mat,
                 train_rank_z,
                 [host.cells[i] for i in self.train_idx],
                 self.train_idx,
@@ -1006,7 +1289,60 @@ class FoldDatasetView:
         }
 
 
-def _train_global_only_baseline(fold_data: FoldDatasetView, cfg, fold_dir: Path, use_amp: bool):
+def _eval_model_on_subset(
+    model: FastSparseCisA2R,
+    sp: GPUSparseSplit,
+    local_indices: Optional[np.ndarray],
+    batch_size: int,
+    *,
+    compute_cis: bool = True,
+    use_global: bool = True,
+    use_context_gate: bool = True,
+    use_amp: bool = False,
+) -> tuple[float, np.ndarray, np.ndarray]:
+    """在 model.eval() + peak_dropout=0.0 下对给定 split（或子集）执行同口径确定性评估。"""
+    model.eval()
+    device = sp.target.device
+    if local_indices is None:
+        idx_all = torch.arange(sp.n_cells, device=device, dtype=torch.long)
+    else:
+        idx_all = torch.as_tensor(np.asarray(local_indices, dtype=np.int64), device=device, dtype=torch.long)
+    n_eval = int(idx_all.numel())
+    amp_ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp)
+
+    preds, trues = [], []
+    loss_sum = 0.0
+    with torch.no_grad():
+        for s0 in range(0, n_eval, batch_size):
+            s1 = min(s0 + batch_size, n_eval)
+            b_idx = idx_all[s0:s1]
+            with amp_ctx:
+                out = model.forward_sparse_batch(
+                    sp,
+                    b_idx,
+                    peak_dropout=0.0,
+                    compute_cis=compute_cis,
+                    use_global=use_global,
+                    use_context_gate=use_context_gate,
+                )
+            y_pred_b = out["y_pred_log"] if (use_global or not compute_cis) else out["local_pred_log"]
+            y_b = sp.target[b_idx]
+            loss_sum += float(F.smooth_l1_loss(y_pred_b.float(), y_b)) * (s1 - s0)
+            preds.append(y_pred_b.float().cpu().numpy())
+            trues.append(y_b.float().cpu().numpy())
+    y_pred = np.concatenate(preds, axis=0) if preds else np.empty((0, sp.target.shape[1]), dtype=np.float32)
+    y_true = np.concatenate(trues, axis=0) if trues else np.empty((0, sp.target.shape[1]), dtype=np.float32)
+    return loss_sum / max(n_eval, 1), y_pred, y_true
+
+
+def _train_global_only_baseline(
+    fold_data: FoldDatasetView,
+    cfg,
+    fold_dir: Path,
+    use_amp: bool,
+    *,
+    export_audit_artifacts: bool = False,
+):
     """训练同折 Global-Only (仅 PeakVI + gene_bias, compute_cis=False) 消融基线。"""
     device = fold_data.device
     g_model = FastSparseCisA2R(
@@ -1030,17 +1366,20 @@ def _train_global_only_baseline(fold_data: FoldDatasetView, cfg, fold_dir: Path,
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=cfg.STAGE2_LR * 0.05)
 
     train_sp = fold_data.splits["train"]
+    val_sp = fold_data.splits["val"]
     n_train = train_sp.n_cells
     amp_ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp)
     shuffler = torch.Generator(device=device)
     shuffler.manual_seed(int(cfg.SEED) + 1000)
 
     records = []
+    history_rows = []
     ckpt_dir = fold_dir / "checkpoints"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     for ep in range(1, epochs + 1):
         g_model.train()
         perm = torch.randperm(n_train, generator=shuffler, device=device)
+        loss_acc, seen = 0.0, 0
         for start in range(0, n_train, cfg.BATCH_SIZE):
             stop = min(start + cfg.BATCH_SIZE, n_train)
             b_idx = perm[start:stop]
@@ -1059,56 +1398,72 @@ def _train_global_only_baseline(fold_data: FoldDatasetView, cfg, fold_dir: Path,
             loss.backward()
             torch.nn.utils.clip_grad_norm_(g_params, 5.0)
             opt.step()
+            bs = stop - start
+            loss_acc += float(loss.detach()) * bs
+            seen += bs
+        cur_lr = float(opt.param_groups[0]["lr"])
         sched.step()
 
         if ep % cfg.VAL_EVERY == 0 or ep == epochs:
-            # 手动前向 val（compute_cis=False）
-            g_model.eval()
-            sp_val = fold_data.splits["val"]
-            preds, loss_sum = [], 0.0
-            with torch.no_grad():
-                for s0 in range(0, sp_val.n_cells, cfg.EVAL_BATCH_SIZE):
-                    s1 = min(s0 + cfg.EVAL_BATCH_SIZE, sp_val.n_cells)
-                    idx = torch.arange(s0, s1, device=device, dtype=torch.long)
-                    with amp_ctx:
-                        out = g_model.forward_sparse_batch(
-                            sp_val, idx, peak_dropout=0.0, compute_cis=False, use_global=True, use_context_gate=False
-                        )
-                    loss_sum += float(F.smooth_l1_loss(out["y_pred_log"].float(), sp_val.target[idx])) * (s1 - s0)
-                    preds.append(out["y_pred_log"].float().cpu().numpy())
-            v_pred = np.concatenate(preds, axis=0)
-            v_true = sp_val.target.cpu().numpy()
-            _, v_sum = compute_gene_cell_metrics(v_true, v_pred, fold_data.genes)
+            val_recon, v_pred, v_true = _eval_model_on_subset(
+                g_model, val_sp, None, cfg.EVAL_BATCH_SIZE,
+                compute_cis=False, use_global=True, use_context_gate=False, use_amp=use_amp,
+            )
+            _, v_sum = compute_detailed_gene_split_metrics(v_true, v_pred, fold_data.genes)
             ckpt_p = ckpt_dir / f"global_only_ep{ep:03d}.pt"
             save_e3_checkpoint(g_model, fold_data, ckpt_p, extra={"mode": "global_only", "epoch": ep})
             records.append({
                 "epoch": ep,
                 "val_full_gene_pearson": v_sum["mean_gene_pearson"],
-                "val_recon": loss_sum / max(sp_val.n_cells, 1),
+                "val_recon": val_recon,
                 "path": str(ckpt_p),
             })
+            if export_audit_artifacts:
+                tr_eval_recon, tr_pred, tr_true = _eval_model_on_subset(
+                    g_model, train_sp, fold_data.train_eval_local_idx, cfg.EVAL_BATCH_SIZE,
+                    compute_cis=False, use_global=True, use_context_gate=False, use_amp=use_amp,
+                )
+                _, tr_sum = compute_detailed_gene_split_metrics(tr_true, tr_pred, fold_data.genes)
+                history_rows.append({
+                    "stage": "global_only",
+                    "epoch": int(ep),
+                    "lr": cur_lr,
+                    "train_batch_loss": loss_acc / max(seen, 1),
+                    "train_eval_recon": tr_eval_recon,
+                    "train_eval_gene_pearson": tr_sum["mean_gene_pearson"],
+                    "train_eval_cell_pearson": tr_sum["mean_cell_pearson"],
+                    "val_recon": val_recon,
+                    "val_cis_rank_proxy": None,
+                    "val_gene_pearson": v_sum["mean_gene_pearson"],
+                    "val_cell_pearson": v_sum["mean_cell_pearson"],
+                    "is_selected": False,
+                })
+
+    extra_weights: dict[str, str] = {}
+    if export_audit_artifacts:
+        go_final_p = fold_dir / "model_global_only_final.pt"
+        save_e3_checkpoint(g_model, fold_data, go_final_p, extra={"mode": "global_only", "epoch": epochs})
+        extra_weights["global_only_final"] = str(go_final_p)
 
     best_g = max(records, key=lambda r: (r["val_full_gene_pearson"], -r["val_recon"], -r["epoch"]))
+    for hr in history_rows:
+        if hr["epoch"] == int(best_g["epoch"]):
+            hr["is_selected"] = True
     best_ckpt = torch.load(best_g["path"], map_location="cpu", weights_only=True)
     g_model = load_e3_checkpoint(best_ckpt, fold_data)
+    if export_audit_artifacts:
+        go_best_p = fold_dir / "model_global_only_best.pt"
+        save_e3_checkpoint(g_model, fold_data, go_best_p, extra={"mode": "global_only", "epoch": int(best_g["epoch"])})
+        extra_weights["global_only_best"] = str(go_best_p)
 
     # 在盲测集 test 推理
-    g_model.eval()
     sp_test = fold_data.splits["test"]
-    preds = []
-    with torch.no_grad():
-        for s0 in range(0, sp_test.n_cells, cfg.EVAL_BATCH_SIZE):
-            s1 = min(s0 + cfg.EVAL_BATCH_SIZE, sp_test.n_cells)
-            idx = torch.arange(s0, s1, device=device, dtype=torch.long)
-            with amp_ctx:
-                out = g_model.forward_sparse_batch(
-                    sp_test, idx, peak_dropout=0.0, compute_cis=False, use_global=True, use_context_gate=False
-                )
-            preds.append(out["y_pred_log"].float().cpu().numpy())
-    test_pred = np.concatenate(preds, axis=0)
-    test_true = sp_test.target.cpu().numpy()
+    _, test_pred, test_true = _eval_model_on_subset(
+        g_model, sp_test, None, cfg.EVAL_BATCH_SIZE,
+        compute_cis=False, use_global=True, use_context_gate=False, use_amp=use_amp,
+    )
     _, recon_sum = compute_gene_cell_metrics(test_true, test_pred, fold_data.genes)
-    return g_model, test_pred, recon_sum, best_g["epoch"]
+    return g_model, test_pred, recon_sum, best_g["epoch"], history_rows, extra_weights
 
 
 def run_single_fold(
@@ -1120,8 +1475,11 @@ def run_single_fold(
     gold_engine: str = "snapatac2",
     run_global_only: bool = True,
     save_fold_weights: bool = False,
+    export_audit_artifacts: bool = False,
+    shuffle_train_pairing: str = "none",
+    train_eval_max_cells: int = 4096,
 ) -> tuple[dict[str, Any], pd.DataFrame]:
-    """执行单个 LOBO 折的完整训练、零泄露选模、盲测评估与显存释放。"""
+    """执行单个 LOBO 折的完整训练、零泄露选模、盲测评估与可选审计导出。"""
     t_fold = time.perf_counter()
     fold_idx = int(split_spec["fold_index"])
     test_batch = str(split_spec["test_batch"])
@@ -1138,7 +1496,14 @@ def run_single_fold(
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(fold_seed)
 
-    fold_data = FoldDatasetView(host, split_spec, var_eps=base_cfg.VAR_EPS)
+    fold_data = FoldDatasetView(
+        host,
+        split_spec,
+        var_eps=base_cfg.VAR_EPS,
+        shuffle_train_pairing=shuffle_train_pairing,
+        shuffle_seed=fold_seed,
+        train_eval_max_cells=train_eval_max_cells,
+    )
     model = None
     g_model = None
     try:
@@ -1156,10 +1521,15 @@ def run_single_fold(
         ).to(device)
 
         train_sp = fold_data.splits["train"]
+        val_sp = fold_data.splits["val"]
+        test_sp = fold_data.splits["test"]
         n_train = train_sp.n_cells
         amp_ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp)
         shuffler = torch.Generator(device=device)
         shuffler.manual_seed(fold_seed)
+
+        audit_history_rows: list[dict[str, Any]] = []
+        saved_weights: dict[str, str] = {}
 
         # ---- Stage 1: Pure-Cis（零 PeakVI，零 Snap 标签） ----
         s1_epochs = max(1, int(base_cfg.STAGE1_EPOCHS))
@@ -1171,6 +1541,7 @@ def run_single_fold(
         for epoch in range(1, s1_epochs + 1):
             model.train()
             perm = torch.randperm(n_train, generator=shuffler, device=device)
+            loss_acc, seen = 0.0, 0
             for start in range(0, n_train, base_cfg.BATCH_SIZE):
                 stop = min(start + base_cfg.BATCH_SIZE, n_train)
                 b_idx = perm[start:stop]
@@ -1201,13 +1572,43 @@ def run_single_fold(
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.cis_parameters(), 5.0)
                 opt1.step()
+                bs = stop - start
+                loss_acc += float(loss.detach()) * bs
+                seen += bs
+            cur_lr = float(opt1.param_groups[0]["lr"])
             sched1.step()
 
             if epoch % base_cfg.VAL_EVERY == 0 or epoch == s1_epochs:
-                val_recon, val_cis_proxy, _, _, _ = evaluate_split_e3(
+                val_recon, val_cis_proxy, val_pred_s1, _, val_true_s1 = evaluate_split_e3(
                     model, fold_data, "val", base_cfg.EVAL_BATCH_SIZE,
                     use_global=False, use_context_gate=False, use_amp=use_amp,
                 )
+                if export_audit_artifacts:
+                    tr_eval_recon, tr_pred_s1, tr_true_s1 = _eval_model_on_subset(
+                        model, train_sp, fold_data.train_eval_local_idx, base_cfg.EVAL_BATCH_SIZE,
+                        compute_cis=True, use_global=False, use_context_gate=False, use_amp=use_amp,
+                    )
+                    _, tr_sum_s1 = compute_detailed_gene_split_metrics(tr_true_s1, tr_pred_s1, fold_data.genes)
+                    _, va_sum_s1 = compute_detailed_gene_split_metrics(val_true_s1, val_pred_s1, fold_data.genes)
+                    audit_history_rows.append({
+                        "stage": "stage1",
+                        "epoch": int(epoch),
+                        "lr": cur_lr,
+                        "train_batch_loss": loss_acc / max(seen, 1),
+                        "train_eval_recon": tr_eval_recon,
+                        "train_eval_gene_pearson": tr_sum_s1["mean_gene_pearson"],
+                        "train_eval_cell_pearson": tr_sum_s1["mean_cell_pearson"],
+                        "val_recon": val_recon,
+                        "val_cis_rank_proxy": val_cis_proxy,
+                        "val_gene_pearson": va_sum_s1["mean_gene_pearson"],
+                        "val_cell_pearson": va_sum_s1["mean_cell_pearson"],
+                        "is_selected": False,
+                    })
+                    print(
+                        f"  [Fold {fold_idx} S1 ep={epoch:02d}] tr_eval_r={tr_sum_s1['mean_gene_pearson']:.4f} "
+                        f"val_r={va_sum_s1['mean_gene_pearson']:.4f} val_proxy={val_cis_proxy:.4f}",
+                        flush=True,
+                    )
                 if epoch >= s1_sel_start or epoch == s1_epochs:
                     ckpt_p = ckpt_dir / f"stage1_ep{epoch:03d}.pt"
                     save_e3_checkpoint(model, fold_data, ckpt_p, extra={"stage": 1, "epoch": epoch})
@@ -1218,9 +1619,21 @@ def run_single_fold(
                         "path": str(ckpt_p),
                     })
 
+        if export_audit_artifacts:
+            s1_final_p = fold_dir / "model_stage1_final.pt"
+            save_e3_checkpoint(model, fold_data, s1_final_p, extra={"stage": 1, "epoch": s1_epochs})
+            saved_weights["stage1_final"] = str(s1_final_p)
+
         best_s1 = max(stage1_records, key=lambda r: (r["val_cis_rank_proxy"], -r["val_recon"], -r["epoch"]))
+        for hr in audit_history_rows:
+            if hr["stage"] == "stage1" and hr["epoch"] == int(best_s1["epoch"]):
+                hr["is_selected"] = True
         s1_ckpt = torch.load(best_s1["path"], map_location="cpu", weights_only=True)
         model = load_e3_checkpoint(s1_ckpt, fold_data)
+        if export_audit_artifacts:
+            s1_best_p = fold_dir / "model_stage1_best.pt"
+            save_e3_checkpoint(model, fold_data, s1_best_p, extra={"stage": 1, "epoch": int(best_s1["epoch"])})
+            saved_weights["stage1_best"] = str(s1_best_p)
 
         # Stage 1 盲测评估（完全不使用 PeakVI）
         s1_test_recon, _, s1_test_pred, _, s1_test_true = evaluate_split_e3(
@@ -1229,12 +1642,22 @@ def run_single_fold(
         )
         _, s1_recon_sum = compute_gene_cell_metrics(s1_test_true, s1_test_pred, fold_data.genes)
         s1_nat_abs, s1_nat_sig = model.native_cis_scores()
-        test_sp = fold_data.splits["test"]
         s1_gpu_mat, _, _ = ce3.gpu_fast_spearman_scores(
             host.raw_csr, test_sp.raw_row_indices, host.local_peak_names,
             host.genes, host.peak_lists, s1_test_pred, device=device, batch_genes=128,
         )
         s1_gpu_sig, _ = gold_matrix_to_edge_vec(fold_data, s1_gpu_mat, np.full_like(s1_gpu_mat, "ok", dtype=object))
+
+        s1_train_eval_pred = s1_val_pred = None
+        if export_audit_artifacts:
+            _, s1_train_eval_pred, _ = _eval_model_on_subset(
+                model, train_sp, fold_data.train_eval_local_idx, base_cfg.EVAL_BATCH_SIZE,
+                compute_cis=True, use_global=False, use_context_gate=False, use_amp=use_amp,
+            )
+            _, s1_val_pred, _ = _eval_model_on_subset(
+                model, val_sp, None, base_cfg.EVAL_BATCH_SIZE,
+                compute_cis=True, use_global=False, use_context_gate=False, use_amp=use_amp,
+            )
 
         # ---- Stage 2: E3c（冻结基础顺式 + PeakVI 全局残差 + 上下文门控） ----
         selected_s2_epoch = None
@@ -1249,6 +1672,7 @@ def run_single_fold(
                 global_ep = s1_epochs + ep2
                 model.train()
                 perm = torch.randperm(n_train, generator=shuffler, device=device)
+                loss_acc, seen = 0.0, 0
                 for start in range(0, n_train, base_cfg.BATCH_SIZE):
                     stop = min(start + base_cfg.BATCH_SIZE, n_train)
                     b_idx = perm[start:stop]
@@ -1277,6 +1701,10 @@ def run_single_fold(
                     loss.backward()
                     torch.nn.utils.clip_grad_norm_(model.global_and_gate_parameters(), 5.0)
                     opt2.step()
+                    bs = stop - start
+                    loss_acc += float(loss.detach()) * bs
+                    seen += bs
+                cur_lr = float(opt2.param_groups[0]["lr"])
                 sched2.step()
 
                 if ep2 % base_cfg.VAL_EVERY == 0 or ep2 == int(base_cfg.STAGE2_EPOCHS):
@@ -1284,7 +1712,7 @@ def run_single_fold(
                         model, fold_data, "val", base_cfg.EVAL_BATCH_SIZE,
                         use_global=True, use_context_gate=base_cfg.USE_CONTEXT_GATE, use_amp=use_amp,
                     )
-                    _, r_sum = compute_gene_cell_metrics(val_true, val_pred, fold_data.genes)
+                    _, r_sum = compute_detailed_gene_split_metrics(val_true, val_pred, fold_data.genes)
                     ckpt_p = ckpt_dir / f"stage2_ep{global_ep:03d}.pt"
                     save_e3_checkpoint(model, fold_data, ckpt_p, extra={"stage": 2, "epoch": global_ep})
                     stage2_records.append({
@@ -1293,17 +1721,55 @@ def run_single_fold(
                         "val_recon": val_recon,
                         "path": str(ckpt_p),
                     })
+                    if export_audit_artifacts:
+                        tr_eval_recon, tr_pred_s2, tr_true_s2 = _eval_model_on_subset(
+                            model, train_sp, fold_data.train_eval_local_idx, base_cfg.EVAL_BATCH_SIZE,
+                            compute_cis=True, use_global=True, use_context_gate=base_cfg.USE_CONTEXT_GATE, use_amp=use_amp,
+                        )
+                        _, tr_sum_s2 = compute_detailed_gene_split_metrics(tr_true_s2, tr_pred_s2, fold_data.genes)
+                        audit_history_rows.append({
+                            "stage": "stage2_e3c",
+                            "epoch": int(global_ep),
+                            "lr": cur_lr,
+                            "train_batch_loss": loss_acc / max(seen, 1),
+                            "train_eval_recon": tr_eval_recon,
+                            "train_eval_gene_pearson": tr_sum_s2["mean_gene_pearson"],
+                            "train_eval_cell_pearson": tr_sum_s2["mean_cell_pearson"],
+                            "val_recon": val_recon,
+                            "val_cis_rank_proxy": None,
+                            "val_gene_pearson": r_sum["mean_gene_pearson"],
+                            "val_cell_pearson": r_sum["mean_cell_pearson"],
+                            "is_selected": False,
+                        })
+                        print(
+                            f"  [Fold {fold_idx} S2 ep={global_ep:02d}] tr_eval_r={tr_sum_s2['mean_gene_pearson']:.4f} "
+                            f"val_r={r_sum['mean_gene_pearson']:.4f} val_recon={val_recon:.5f}",
+                            flush=True,
+                        )
+
+            if export_audit_artifacts:
+                e3c_final_p = fold_dir / "model_E3c_fold_final.pt"
+                save_e3_checkpoint(
+                    model, fold_data, e3c_final_p,
+                    extra={"fold_index": fold_idx, "test_batch": test_batch, "s1_epoch": best_s1["epoch"], "s2_epoch": s1_epochs + int(base_cfg.STAGE2_EPOCHS)},
+                )
+                saved_weights["e3c_final"] = str(e3c_final_p)
 
             best_s2 = max(stage2_records, key=lambda r: (r["val_full_gene_pearson"], -r["val_recon"], -r["epoch"]))
+            for hr in audit_history_rows:
+                if hr["stage"] == "stage2_e3c" and hr["epoch"] == int(best_s2["epoch"]):
+                    hr["is_selected"] = True
             s2_ckpt = torch.load(best_s2["path"], map_location="cpu", weights_only=True)
             model = load_e3_checkpoint(s2_ckpt, fold_data)
             selected_s2_epoch = best_s2["epoch"]
 
-        if save_fold_weights:
+        if save_fold_weights or export_audit_artifacts:
+            e3c_best_p = fold_dir / "model_E3c_fold_best.pt"
             save_e3_checkpoint(
-                model, fold_data, fold_dir / "model_E3c_fold_best.pt",
+                model, fold_data, e3c_best_p,
                 extra={"fold_index": fold_idx, "test_batch": test_batch, "s1_epoch": best_s1["epoch"], "s2_epoch": selected_s2_epoch},
             )
+            saved_weights["e3c_best"] = str(e3c_best_p)
 
         use_g = base_cfg.STAGE2_EPOCHS > 0
         use_cg = use_g and base_cfg.USE_CONTEXT_GATE
@@ -1313,6 +1779,17 @@ def run_single_fold(
         )
         e3c_gene_df, e3c_recon_sum = compute_gene_cell_metrics(e3c_test_true, e3c_test_pred, fold_data.genes)
         e3c_gene_df.to_csv(fold_dir / "fold_gene_metrics.csv", index=False)
+
+        e3c_train_eval_pred = e3c_val_pred = None
+        if export_audit_artifacts:
+            _, e3c_train_eval_pred, e3c_train_eval_true = _eval_model_on_subset(
+                model, train_sp, fold_data.train_eval_local_idx, base_cfg.EVAL_BATCH_SIZE,
+                compute_cis=True, use_global=use_g, use_context_gate=use_cg, use_amp=use_amp,
+            )
+            _, e3c_val_pred, e3c_val_true = _eval_model_on_subset(
+                model, val_sp, None, base_cfg.EVAL_BATCH_SIZE,
+                compute_cis=True, use_global=use_g, use_context_gate=use_cg, use_amp=use_amp,
+            )
 
         e3c_nat_abs, e3c_nat_sig = model.native_cis_scores()
         e3c_del_abs, e3c_del_sig, _ = model.compute_exact_local_deletion_sparse(
@@ -1328,6 +1805,7 @@ def run_single_fold(
         g_recon_sum = {}
         g_gpu_sig = None
         g_epoch = None
+        g_test_pred = g_val_pred = g_train_eval_pred = None
         if run_global_only:
             g_cfg = make_variant_config(
                 "E3c", baseline_dir=base_cfg.BASELINE_DIR, rna_path=base_cfg.RNA_PATH,
@@ -1339,29 +1817,49 @@ def run_single_fold(
             g_cfg.BATCH_SIZE = base_cfg.BATCH_SIZE
             g_cfg.EVAL_BATCH_SIZE = base_cfg.EVAL_BATCH_SIZE
             g_cfg.SEED = fold_seed
-            g_model, g_test_pred, g_recon_sum, g_epoch = _train_global_only_baseline(fold_data, g_cfg, fold_dir, use_amp)
+            g_model, g_test_pred, g_recon_sum, g_epoch, go_hist, go_weights = _train_global_only_baseline(
+                fold_data, g_cfg, fold_dir, use_amp, export_audit_artifacts=export_audit_artifacts,
+            )
+            audit_history_rows.extend(go_hist)
+            saved_weights.update(go_weights)
+            if export_audit_artifacts:
+                _, g_train_eval_pred, _ = _eval_model_on_subset(
+                    g_model, train_sp, fold_data.train_eval_local_idx, base_cfg.EVAL_BATCH_SIZE,
+                    compute_cis=False, use_global=True, use_context_gate=False, use_amp=use_amp,
+                )
+                _, g_val_pred, _ = _eval_model_on_subset(
+                    g_model, val_sp, None, base_cfg.EVAL_BATCH_SIZE,
+                    compute_cis=False, use_global=True, use_context_gate=False, use_amp=use_amp,
+                )
             g_gpu_mat, _, _ = ce3.gpu_fast_spearman_scores(
                 host.raw_csr, test_sp.raw_row_indices, host.local_peak_names,
                 host.genes, host.peak_lists, g_test_pred, device=device, batch_genes=128,
             )
             g_gpu_sig, _ = gold_matrix_to_edge_vec(fold_data, g_gpu_mat, np.full_like(g_gpu_mat, "ok", dtype=object))
 
-        # 清理本折临时模型权重目录以控制磁盘占用
+        # 清理本折临时中间 epoch checkpoint（保留 explicit saved_weights）
         for p in ckpt_dir.glob("*.pt"):
             p.unlink(missing_ok=True)
 
         # ---- 盲测批次真实金标准 & 训练侧跨批次真实 RNA 上限 ----
-        y_test_real = host.rna_file.read(test_sp.cells, host.genes)
+        if host.rna_source_used == "counts":
+            y_test_real = host.target_all[test_sp.raw_row_indices]
+            gold_rna_repr = f"counts->{host.rna_target_mode_used}"
+        else:
+            y_test_real = host.rna_file.read(test_sp.cells, host.genes)
+            gold_rna_repr = f"raw_layer:{host.rna_source_used}"
+
         if gold_engine == "snapatac2":
             rna_stat = host.rna_path.resolve().stat()
             batch_hash = hashlib.sha256(
-                f"lobo:{test_batch}:{rna_stat.st_size}:{rna_stat.st_mtime_ns}:{host.metadata['rna_target_source']}".encode()
+                f"lobo:{split_spec.get('split_scheme', 'lobo')}:{test_batch}:{len(test_sp.cells)}:{rna_stat.st_size}:{rna_stat.st_mtime_ns}:{gold_rna_repr}".encode()
             ).hexdigest()
             test_gold_mat, test_gold_st_mat, _ = ce3.compute_batched_snap_scores(
                 host.atac_raw, test_sp.cells, host.genes, host.peak_lists, y_test_real,
-                split_name=f"lobo_test_{_slugify_label(test_batch)}", label="true_rna",
+                split_name=f"lobo_test_{_slugify_label(test_batch)}_{_slugify_label(host.rna_source_used)}",
+                label="true_rna",
                 candidates_sha256=host.cand_sha256, cache_dir=base_cfg.SNAP_CACHE_DIR,
-                expr_identity_sha256=batch_hash, rna_source_tag=host.metadata["rna_target_source"],
+                expr_identity_sha256=batch_hash, rna_source_tag=gold_rna_repr,
                 gene_batch_size=32, read_budget_mb=256,
                 atac_csr=host.raw_csr, row_indices=test_sp.raw_row_indices, atac_peak_names=host.local_peak_names,
             )
@@ -1377,7 +1875,10 @@ def run_single_fold(
         # 训练侧其余批次真实 RNA 跨批次上限 (train_batches_real_rna -> test_batch)
         remain_idx = np.sort(np.concatenate([fold_data.train_idx, fold_data.val_idx]))
         remain_cells = [host.cells[i] for i in remain_idx]
-        y_remain_real = host.rna_file.read(remain_cells, host.genes)
+        if host.rna_source_used == "counts":
+            y_remain_real = host.target_all[remain_idx]
+        else:
+            y_remain_real = host.rna_file.read(remain_cells, host.genes)
         ceil_mat, ceil_st_mat, _ = ce3.gpu_fast_spearman_scores(
             host.raw_csr, remain_idx, host.local_peak_names,
             host.genes, host.peak_lists, y_remain_real, device=device, batch_genes=128,
@@ -1430,15 +1931,139 @@ def run_single_fold(
         dist_df.to_csv(fold_dir / "fold_distance_bins.csv", index=False)
         dist_df.loc[dist_df["distance_bin"] == "all"].to_csv(fold_dir / "fold_method_comparison.csv", index=False)
 
+        # ---- 完整审计产物导出（C01/C02/C03/C04/C06/B03/B04） ----
+        audit_artifact_hashes: dict[str, str] = {}
+        if export_audit_artifacts:
+            # 1) 逐轮同口径 eval 学习曲线
+            hist_path = fold_dir / "fold_training_history.csv"
+            pd.DataFrame(audit_history_rows).to_csv(hist_path, index=False)
+
+            # 2) train_eval 子集细胞记录与打乱映射
+            sub_df = pd.DataFrame({
+                "local_train_pos": fold_data.train_eval_local_idx,
+                "global_cell_pos": fold_data.train_eval_global_idx,
+                "cell_id": [host.cells[i] for i in fold_data.train_eval_global_idx],
+                "batch": [str(host.batch_info["labels"][i]) for i in fold_data.train_eval_global_idx],
+            })
+            sub_df.to_csv(fold_dir / "fold_train_eval_subset_cells.csv", index=False)
+
+            if fold_data.shuffle_train_pairing != "none":
+                shuf_df = pd.DataFrame({
+                    "atac_global_pos": fold_data.train_idx,
+                    "atac_cell_id": [host.cells[i] for i in fold_data.train_idx],
+                    "atac_batch": [str(host.batch_info["labels"][i]) for i in fold_data.train_idx],
+                    "rna_paired_global_pos": fold_data.train_idx[fold_data.train_shuffle_perm],
+                    "rna_paired_cell_id": [host.cells[i] for i in fold_data.train_idx[fold_data.train_shuffle_perm]],
+                    "rna_paired_batch": [str(host.batch_info["labels"][i]) for i in fold_data.train_idx[fold_data.train_shuffle_perm]],
+                })
+                shuf_df.to_csv(fold_dir / "fold_train_shuffle_map.csv.gz", index=False, compression="gzip")
+
+            # 3) 全模型 × 全切分同口径对比与训练集基因均值基线
+            split_targets = {
+                "train_eval": e3c_train_eval_true,
+                "val": e3c_val_true,
+                "test": e3c_test_true,
+            }
+            split_preds: dict[str, dict[str, Optional[np.ndarray]]] = {
+                "stage1": {"train_eval": s1_train_eval_pred, "val": s1_val_pred, "test": s1_test_pred},
+                "e3c": {"train_eval": e3c_train_eval_pred, "val": e3c_val_pred, "test": e3c_test_pred},
+                "global_only": {"train_eval": g_train_eval_pred, "val": g_val_pred, "test": g_test_pred},
+                "train_gene_mean_baseline": {
+                    sp_n: np.broadcast_to(fold_data.train_gene_mean[None, :], tgt_arr.shape).astype(np.float32)
+                    for sp_n, tgt_arr in split_targets.items()
+                },
+            }
+            comp_rows = []
+            per_gene_frames = []
+            for m_name, sp_map in split_preds.items():
+                for sp_name, pred_arr in sp_map.items():
+                    if pred_arr is None:
+                        continue
+                    gdf, ssum = compute_detailed_gene_split_metrics(split_targets[sp_name], pred_arr, fold_data.genes)
+                    gdf.insert(0, "split", sp_name)
+                    gdf.insert(0, "model", m_name)
+                    per_gene_frames.append(gdf)
+                    comp_rows.append({"fold_index": fold_idx, "test_batch": test_batch, "model": m_name, "split": sp_name, **ssum})
+            pd.DataFrame(comp_rows).to_csv(fold_dir / "fold_split_comparison_summary.csv", index=False)
+            pd.concat(per_gene_frames, ignore_index=True).to_csv(
+                fold_dir / "fold_per_gene_split_metrics.csv.gz", index=False, compression="gzip",
+            )
+
+            # 4) 压缩导出预测与双口径目标矩阵 + 完整元信息
+            npz_payload: dict[str, Any] = {
+                "genes": np.asarray(fold_data.genes),
+                "test_cells": np.asarray(test_sp.cells),
+                "val_cells": np.asarray(val_sp.cells),
+                "train_eval_cells": np.asarray([host.cells[i] for i in fold_data.train_eval_global_idx]),
+                "test_true": e3c_test_true.astype(np.float32),
+                "test_pred_stage1": s1_test_pred.astype(np.float32),
+                "test_pred_e3c": e3c_test_pred.astype(np.float32),
+                "val_true": e3c_val_true.astype(np.float32),
+                "val_pred_stage1": s1_val_pred.astype(np.float32),
+                "val_pred_e3c": e3c_val_pred.astype(np.float32),
+                "train_eval_true": e3c_train_eval_true.astype(np.float32),
+                "train_eval_pred_stage1": s1_train_eval_pred.astype(np.float32),
+                "train_eval_pred_e3c": e3c_train_eval_pred.astype(np.float32),
+                "train_gene_mean_baseline": fold_data.train_gene_mean.astype(np.float32),
+            }
+            if g_test_pred is not None:
+                npz_payload["test_pred_global_only"] = g_test_pred.astype(np.float32)
+                npz_payload["val_pred_global_only"] = g_val_pred.astype(np.float32)
+                npz_payload["train_eval_pred_global_only"] = g_train_eval_pred.astype(np.float32)
+
+            has_raw_ref = False
+            if host.has_raw_counts_layer and host.rna_source_used != "counts":
+                raw_ref_mat = host.compute_raw_counts_cp10k_log1p(test_sp.cells)
+                if raw_ref_mat is not None:
+                    npz_payload["test_true_raw_counts_cp10k_log1p"] = raw_ref_mat.astype(np.float32)
+                    has_raw_ref = True
+
+            npz_path = fold_dir / "fold_predictions_and_targets.npz"
+            np.savez_compressed(npz_path, **npz_payload)
+
+            for w_k, w_p in saved_weights.items():
+                if Path(w_p).is_file():
+                    audit_artifact_hashes[f"weight_{w_k}_sha256"] = ce3.sha256_file(w_p)
+            audit_artifact_hashes["predictions_npz_sha256"] = ce3.sha256_file(npz_path)
+
+            edges_path = fold_dir / "fold_all_edges.csv.gz"
+            edge_df.to_csv(edges_path, index=False, compression="gzip")
+            audit_artifact_hashes["all_edges_csv_gz_sha256"] = ce3.sha256_file(edges_path)
+
+            pred_meta = {
+                "fold_index": fold_idx,
+                "test_batch": test_batch,
+                "split_scheme": split_spec.get("split_scheme", "lobo"),
+                "rna_source_used": host.rna_source_used,
+                "rna_target_mode_used": host.rna_target_mode_used,
+                "gold_rna_representation": gold_rna_repr,
+                "shuffle_train_pairing": fold_data.shuffle_train_pairing,
+                "n_genes": len(fold_data.genes),
+                "n_test_cells": len(test_sp.cells),
+                "n_val_cells": len(val_sp.cells),
+                "n_train_eval_cells": len(fold_data.train_eval_global_idx),
+                "has_test_true_raw_counts_cp10k_log1p": has_raw_ref,
+                "dtype": "float32",
+                "shapes": {k: list(v.shape) for k, v in npz_payload.items()},
+                "hashes": audit_artifact_hashes,
+            }
+            save_json_safe(pred_meta, fold_dir / "fold_predictions_meta.json")
+
         fold_summary = {
             "status": "complete",
             "fold_index": fold_idx,
             "test_batch": test_batch,
             "val_batch": split_spec.get("val_batch"),
+            "split_scheme": split_spec.get("split_scheme", "lobo"),
+            "rna_source_used": host.rna_source_used,
+            "rna_target_mode_used": host.rna_target_mode_used,
+            "gold_rna_representation": gold_rna_repr,
+            "shuffle_train_pairing": fold_data.shuffle_train_pairing,
             "n_train_cells": int(len(fold_data.train_idx)),
             "n_val_cells": int(len(fold_data.val_idx)),
             "n_test_cells": int(len(fold_data.test_idx)),
             "selected_s1_epoch": int(best_s1["epoch"]),
+            "best_s1_val_cis_rank_proxy": float(best_s1["val_cis_rank_proxy"]),
             "selected_s2_epoch": int(selected_s2_epoch) if selected_s2_epoch is not None else None,
             "selected_global_only_epoch": int(g_epoch) if g_epoch is not None else None,
             "s1_test_recon": float(s1_test_recon),
@@ -1454,6 +2079,7 @@ def run_single_fold(
             "global_only_mean_cell_pearson": g_recon_sum.get("mean_cell_pearson"),
             "elapsed_seconds": time.perf_counter() - t_fold,
             "gold_engine": gold_engine,
+            "audit_artifact_hashes": audit_artifact_hashes,
         }
         save_json_safe(fold_summary, fold_dir / "fold_summary.json")
         print(
@@ -1499,11 +2125,23 @@ def run_lobo_foreground(args) -> Path:
     host = LoboSharedHostData(
         args.baseline_dir, args.rna, args.atac,
         device=device, batch_key=args.batch_key, batch_source=args.batch_source,
+        rna_source_override=args.rna_source, rna_target_mode=args.rna_target_mode,
+        probe_raw_counts_layer=bool(args.export_audit_artifacts),
     )
     try:
-        splits = build_lobo_splits(
-            host.batch_info["labels"], val_mode=args.val_mode, val_frac=args.val_frac, seed=args.seed,
-        )
+        split_seed = int(args.seed if args.split_seed is None else args.split_seed)
+        if args.split_scheme == "lobo":
+            splits = build_lobo_splits(
+                host.batch_info["labels"], val_mode=args.val_mode, val_frac=args.val_frac, seed=split_seed,
+            )
+        elif args.split_scheme == "within_batch_new_cells":
+            splits = build_within_batch_split(
+                host.batch_info["labels"], val_frac=args.val_frac, test_frac=args.val_frac, seed=split_seed,
+            )
+        else:
+            raise ValueError(f"不支持的 split_scheme: {args.split_scheme!r}")
+        for sp in splits:
+            sp["split_scheme"] = args.split_scheme
         target_fold_indices = _parse_fold_selection(args.folds, splits)
 
         base_cfg = make_variant_config(
@@ -1536,7 +2174,11 @@ def run_lobo_foreground(args) -> Path:
             stage1_epochs=int(base_cfg.STAGE1_EPOCHS),
             stage2_epochs=int(base_cfg.STAGE2_EPOCHS),
             batch_size=int(base_cfg.BATCH_SIZE),
-            rna_target_source=str(host.metadata.get("rna_target_source", "")),
+            rna_target_source=str(host.rna_source_used),
+            split_scheme=args.split_scheme,
+            split_seed=split_seed,
+            rna_target_mode=host.rna_target_mode_used,
+            shuffle_train_pairing=args.shuffle_train_pairing,
         )
 
         if args.resume_dir is not None:
@@ -1561,10 +2203,17 @@ def run_lobo_foreground(args) -> Path:
             "batches": host.batch_info["batches"],
             "n_batches": len(host.batch_info["batches"]),
             "batch_counts": host.batch_info["counts"],
+            "split_scheme": args.split_scheme,
+            "split_seed": split_seed,
             "val_mode": args.val_mode,
             "val_frac": args.val_frac,
             "gold_engine": args.gold_engine,
             "skip_global_only": bool(args.skip_global_only),
+            "rna_source_used": host.rna_source_used,
+            "rna_target_mode_used": host.rna_target_mode_used,
+            "shuffle_train_pairing": args.shuffle_train_pairing,
+            "export_audit_artifacts": bool(args.export_audit_artifacts),
+            "train_eval_max_cells": int(args.train_eval_max_cells),
             "seed": int(args.seed),
             "epochs_s1": args.epochs_s1,
             "epochs_s2": args.epochs_s2,
@@ -1595,6 +2244,9 @@ def run_lobo_foreground(args) -> Path:
                 gold_engine=args.gold_engine,
                 run_global_only=not args.skip_global_only,
                 save_fold_weights=bool(args.save_fold_weights),
+                export_audit_artifacts=bool(args.export_audit_artifacts),
+                shuffle_train_pairing=args.shuffle_train_pairing,
+                train_eval_max_cells=int(args.train_eval_max_cells),
             )
             fold_summaries.append(fsum)
             dist_frames.append(ddf)
@@ -1681,19 +2333,29 @@ def launch_background(args):
         "--snap-cache-dir", str(args.snap_cache_dir),
         "--output-root", str(args.output_root),
         "--batch-source", args.batch_source,
+        "--split-scheme", args.split_scheme,
         "--val-mode", args.val_mode,
         "--val-frac", str(args.val_frac),
         "--folds", args.folds,
         "--gold-engine", args.gold_engine,
+        "--rna-target-mode", args.rna_target_mode,
+        "--shuffle-train-pairing", args.shuffle_train_pairing,
+        "--train-eval-max-cells", str(args.train_eval_max_cells),
         "--seed", str(args.seed),
         "--worker-status-file", str(status_path),
     ]
     if args.batch_key:
         cmd.extend(["--batch-key", args.batch_key])
+    if args.rna_source:
+        cmd.extend(["--rna-source", args.rna_source])
+    if args.split_seed is not None:
+        cmd.extend(["--split-seed", str(args.split_seed)])
     if args.skip_global_only:
         cmd.append("--skip-global-only")
     if args.save_fold_weights:
         cmd.append("--save-fold-weights")
+    if args.export_audit_artifacts:
+        cmd.append("--export-audit-artifacts")
     if args.resume_dir is not None:
         cmd.extend(["--resume-dir", str(args.resume_dir)])
     if args.epochs_s1 is not None:
@@ -1725,12 +2387,19 @@ def parse_args(argv=None):
     p.add_argument("--inspect-batches", action="store_true", help="仅读取 h5ad obs 探测批次列并退出")
     p.add_argument("--batch-key", type=str, default=None, help="显式指定批次列名；省略时按安全优先级自动检测")
     p.add_argument("--batch-source", choices=["auto", "rna", "atac"], default="auto")
+    p.add_argument("--split-scheme", choices=["lobo", "within_batch_new_cells"], default="lobo", help="划分方案：跨批次留一或同批次留出新细胞")
+    p.add_argument("--split-seed", type=int, default=None, help="数据划分专用种子（省略时默认等于 --seed，用于固定划分跑多种子 C05）")
     p.add_argument("--val-mode", choices=["stratified_cell", "leave_one_val_batch"], default="stratified_cell")
     p.add_argument("--val-frac", type=float, default=0.10)
     p.add_argument("--folds", type=str, default="all", help="all 或逗号分隔折号/批次名（如 0,1）")
     p.add_argument("--gold-engine", choices=["snapatac2", "gpu_exact"], default="snapatac2")
+    p.add_argument("--rna-source", type=str, default=None, help="覆盖 RNA 目标层（例如 counts 或 scvi_normalized；省略沿用 metadata）")
+    p.add_argument("--rna-target-mode", choices=["auto", "scale_log1p", "log1p"], default="auto", help="RNA 目标归一化模式（counts 下 auto 自动映射为 scale_log1p）")
+    p.add_argument("--shuffle-train-pairing", choices=["none", "global", "within_batch"], default="none", help="C06 负对照：仅打乱训练集 ATAC-RNA 细胞配对")
     p.add_argument("--skip-global-only", action="store_true", help="跳过同折 Global-Only (PeakVI) 消融训练")
     p.add_argument("--save-fold-weights", action="store_true", help="保存每折最终模型权重 .pt（默认不保存以节省磁盘）")
+    p.add_argument("--export-audit-artifacts", action="store_true", help="导出全套可审计产物（逐轮曲线、三模型 best/final 权重、预测 npz、全边表、均值基线等）")
+    p.add_argument("--train-eval-max-cells", type=int, default=4096, help="每轮学习曲线评估使用的固定训练集分层抽样上限")
     p.add_argument("--resume-dir", type=Path, default=None, help="已有 LOBO 输出目录，用于断点续跑")
     p.add_argument("--output-root", type=Path, default=SUITE_ROOT / "runs" / "LOBO")
     p.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto")

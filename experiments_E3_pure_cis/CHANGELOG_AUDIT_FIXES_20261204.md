@@ -32,9 +32,17 @@
 
 ---
 
-## 三、待 GPU 服务器阶段推进事项（不在此提交内假装已完成）
+## 三、新增可审计导出、原始 `counts` 对照与基线/负对照功能（[`run_lobo_validation.py`](run_lobo_validation.py)）
 
-以下必须依赖 GPU 与服务器完整 `.h5ad` 数据的实验，将在后续独立新 `run_id` 中执行（不修改历史 `82.67%` 归档）：
-1. 补充保存每折 `Stage 1 / E3c / Global-Only` 最佳权重、同口径 `model.eval()` 逐 epoch `train_eval / val` 学习曲线、逐细胞预测与逐边明细；
-2. 增加 `layers/counts` 原始 UMI 确定性归一化目标对照、训练集基因均值基线与打乱负对照；
-3. 先跑 1 折先导验证确认修复后全部数值与导出产物后，再视需求扩展至 6 折（及按需 `leave_one_val_batch` / 3 折 `AK+SCC` 成对留出）。
+为支撑独立复审第九节第 2–6 条验收要求，新增以下向后兼容能力（均在显式传参时启用，不改变默认兼容接口）：
+1. **`--export-audit-artifacts`**：在每折落盘 `fold_training_history.csv`（每验证轮同口径 `model.eval()` 下固定 `train_eval` 分层子集与 `val` 曲线）、`model_stage1_{best,final}.pt` / `model_E3c_fold_{best,final}.pt` / `model_global_only_{best,final}.pt` 及 SHA256、`fold_split_comparison_summary.csv` & `fold_per_gene_split_metrics.csv.gz`（含 `stage1` / `e3c` / `global_only` / `train_gene_mean_baseline` 四组对照；常数均值基线的 Pearson/Spearman 严格置 `NaN` 标 `constant_prediction`）、`fold_predictions_and_targets.npz`（含可选独立 `test_true_raw_counts_cp10k_log1p`）与 `fold_all_edges.csv.gz`。
+2. **`--rna-source counts` & `--rna-target-mode`**：支持直接读取 `layers/counts` 执行逐细胞 `CP10K + log1p + clip`（`counts` 下 `auto` 自动强制 `scale_log1p`），且金标准与训练集上限计算自动切换至 `CP10K + log1p` 目标并与 `scvi_normalized` 隔离缓存键。
+3. **`--split-scheme within_batch_new_cells` & `--split-seed`**：新增同批次内 `80/10/10` 分层留出新细胞评估模式，并将划分种子与训练随机种子解耦以支撑多种子评估（`C05`）。
+4. **`--shuffle-train-pairing {none,global,within_batch}`**：仅对训练集应用 ATAC–RNA 配对打乱（导出 `fold_train_shuffle_map.csv.gz`），`val`/`test` 绝不打乱。
+
+---
+
+## 四、待 GPU 服务器阶段运行验证（见 [`README.md`](README.md#五修复后-1-折先导可审计验证命令2026-12-04-新增)）
+
+1. 先用独立 `--output-root` 跑完 `Fold 0` 四组 1 折先导对比（`scvi_normalized` + 审计导出、`counts` 原始计数对照、`within_batch_new_cells`、`within_batch` 打乱负对照）；
+2. 确认所有导出矩阵、曲线与漏洞修复指标口径全部对齐后，再按需扩展全 6 折及多种子评估。
