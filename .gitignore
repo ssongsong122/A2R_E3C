@@ -11,12 +11,14 @@
 
 # 1. 最终版核心代码与 LOBO 审计（E3c Pure Cis 主线）
 !/experiments_E3_pure_cis/
+!/2026DimChange/
 
 # 2. 最终版文档与流程图集
 !/A2R_peak_gene优化冻结存档_20261128.md
 !/A2R_E3c_源码逐条拆解与核对手册.md
 !/A2R_E3c_模型架构与流程图集_优化版.pdf
 !/A2R_E3c_流程图集/
+!/A2R-E3c_维度消融实验计划.md
 
 # 3. 环境与项目基础配置
 !/environment-a2r.yml
@@ -36,3 +38,5 @@ Thumbs.db
 .env
 *.tmp
 *.log
+2026DimChange/dimension_ablation*/
+2026DimChange/background_runs/
