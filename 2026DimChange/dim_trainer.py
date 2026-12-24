@@ -374,27 +374,55 @@ def run_single_dim_experiment(
     resource_path = run_dir / "resource_metrics.json"
     config_path = run_dir / "config_snapshot.json"
 
-    # 若已完成且非覆盖模式，校验配置匹配后直接复用
+    device = resolve_device(cfg.device) if shared_data is None else shared_data.device
+    use_amp = (device.type == "cuda") and bool(cfg.use_amp_bf16)
+
+    owns_data = shared_data is None
+    dataset = shared_data if shared_data is not None else load_ablation_dataset(cfg, device=device)
+
+    split_fp = _make_split_fingerprint(dataset)
+    dataset_id = f"{dataset.metadata['artifact_id']}:{dataset.cand_sha256[:12]}"
+
+    # 若已完成且非覆盖模式，严格校验维度、种子、数据指纹、RNA 口径与训练超参全部一致后才允许复用
     if not overwrite and val_metrics_path.is_file() and resource_path.is_file() and config_path.is_file():
         prev_res = json.loads(resource_path.read_text(encoding="utf-8"))
         if prev_res.get("status") == "complete":
             prev_cfg = json.loads(config_path.read_text(encoding="utf-8"))
-            if (
-                prev_cfg.get("d_model") == int(d_model)
-                and prev_cfg.get("global_hidden") == int(global_hidden)
-                and prev_cfg.get("d_gate") == int(d_gate)
-                and prev_cfg.get("seed") == int(seed)
-            ):
-                print(f"[DimAblation] {run_id} 已完成，直接复用已有结果。", flush=True)
-                return {
-                    "run_id": run_id,
-                    "run_dir": str(run_dir),
-                    "status": "complete",
-                    "reused_existing_run": True,
-                    "val_metrics": json.loads(val_metrics_path.read_text(encoding="utf-8")),
-                    "resource_metrics": prev_res,
-                    "config_snapshot": prev_cfg,
-                }
+            prev_ab = prev_cfg.get("ablation_config") or {}
+            checks = {
+                "d_model": (prev_cfg.get("d_model"), int(d_model)),
+                "global_hidden": (prev_cfg.get("global_hidden"), int(global_hidden)),
+                "d_gate": (prev_cfg.get("d_gate"), int(d_gate)),
+                "seed": (prev_cfg.get("seed"), int(seed)),
+                "artifact_id": (prev_cfg.get("artifact_id"), str(dataset.metadata["artifact_id"])),
+                "candidate_csv_sha256": (prev_cfg.get("candidate_csv_sha256"), str(dataset.cand_sha256)),
+                "split_fingerprint_sha256": (prev_cfg.get("split_fingerprint_sha256"), split_fp),
+                "rna_target_source": (prev_cfg.get("rna_target_source"), str(dataset.metadata["rna_target_source"])),
+                "gold_engine": (prev_ab.get("gold_engine"), str(cfg.gold_engine)),
+                "stage1_epochs": (prev_ab.get("stage1_epochs"), int(cfg.stage1_epochs)),
+                "stage2_epochs": (prev_ab.get("stage2_epochs"), int(cfg.stage2_epochs)),
+                "batch_size": (prev_ab.get("batch_size"), int(cfg.batch_size)),
+            }
+            mismatches = [f"{k}: prev={a!r} vs curr={b!r}" for k, (a, b) in checks.items() if a != b]
+            if mismatches:
+                if owns_data:
+                    dataset.close()
+                raise RuntimeError(
+                    f"检测到已有目录 {run_dir} 但数据/口径/配置指纹不一致，拒绝静默混跑（请更换 --output-root 或加 --overwrite）："
+                    + "; ".join(mismatches)
+                )
+            print(f"[DimAblation] {run_id} 已完成且全指纹校验一致，直接复用已有结果。", flush=True)
+            if owns_data:
+                dataset.close()
+            return {
+                "run_id": run_id,
+                "run_dir": str(run_dir),
+                "status": "complete",
+                "reused_existing_run": True,
+                "val_metrics": json.loads(val_metrics_path.read_text(encoding="utf-8")),
+                "resource_metrics": prev_res,
+                "config_snapshot": prev_cfg,
+            }
 
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "checkpoints").mkdir(exist_ok=True)
@@ -406,15 +434,6 @@ def run_single_dim_experiment(
         log_lines.append(line)
         print(line, flush=True)
         (run_dir / "train.log").write_text("\n".join(log_lines) + "\n", encoding="utf-8")
-
-    device = resolve_device(cfg.device) if shared_data is None else shared_data.device
-    use_amp = (device.type == "cuda") and bool(cfg.use_amp_bf16)
-
-    owns_data = shared_data is None
-    dataset = shared_data if shared_data is not None else load_ablation_dataset(cfg, device=device)
-
-    split_fp = _make_split_fingerprint(dataset)
-    dataset_id = f"{dataset.metadata['artifact_id']}:{dataset.cand_sha256[:12]}"
     config_snapshot = {
         "run_id": run_id,
         "exp_id": exp_id or run_id,
@@ -473,7 +492,7 @@ def run_single_dim_experiment(
         # ======================================================================
         # Stage 1：完整训练 OR 严格校验复用已有最佳 Stage 1 checkpoint
         # ======================================================================
-        s1_wall_sec = 0.0
+        s1_wall_sec: Optional[float] = None
         s1_epoch_times: list[float] = []
         s1_peak_mem_mb: Optional[float] = None
         s1_best_epoch: Optional[int] = None
@@ -578,6 +597,8 @@ def run_single_dim_experiment(
                         val_cis_rank_proxy=val_cis_proxy,
                         val_full_gene_pearson=r_sum["mean_gene_pearson"],
                     )
+                    if val_cis_proxy is None or not math.isfinite(float(val_cis_proxy)):
+                        raise RuntimeError(f"Stage 1 验证集 val_cis_rank_proxy 非有限 (epoch={epoch}): {val_cis_proxy!r}")
                     if epoch >= cfg.stage1_sel_start or epoch == cfg.stage1_epochs:
                         ckpt_p = run_dir / "checkpoints" / f"stage1_ep{epoch:03d}.pt"
                         save_e3_checkpoint(
@@ -761,6 +782,8 @@ def run_single_dim_experiment(
                         use_global=True, use_context_gate=cfg.use_context_gate, use_amp=use_amp,
                     )
                     _, r_sum = compute_rna_reconstruction_metrics(val_true, val_pred, dataset.genes, compute_spearman=False)
+                    if r_sum["mean_gene_pearson"] is None or not math.isfinite(float(r_sum["mean_gene_pearson"])):
+                        raise RuntimeError(f"Stage 2 验证集 mean_gene_pearson 非有限 (ep2={ep2}): {r_sum['mean_gene_pearson']!r}")
                     row.update(val_recon=val_recon, val_full_gene_pearson=r_sum["mean_gene_pearson"])
                     ckpt_p = run_dir / "checkpoints" / f"stage2_ep{global_ep:03d}.pt"
                     save_e3_checkpoint(
@@ -860,7 +883,7 @@ def run_single_dim_experiment(
             "params_match_theory": bool(p_info_s2["matches_theory"]),
             "best_s1_epoch": s1_best_epoch,
             "best_s2_epoch": s2_best_epoch,
-            "stage1_wall_time_seconds": float(s1_wall_sec),
+            "stage1_wall_time_seconds": (float(s1_wall_sec) if s1_wall_sec is not None else None),
             "stage1_origin_wall_time_seconds": s1_ref.get("stage1_origin_wall_time_seconds"),
             "stage1_epoch_time_seconds": (float(np.mean(s1_epoch_times)) if s1_epoch_times else None),
             "stage1_peak_gpu_memory_mb": s1_peak_mem_mb,
@@ -878,11 +901,12 @@ def run_single_dim_experiment(
         save_json_safe(resource_metrics, resource_path)
 
         r2 = val_metrics["rna_reconstruction_stage2_y_hat"]
+        s1_t_str = f"{s1_wall_sec:.1f}s" if s1_wall_sec is not None else "reused"
         _log(
             f"[{run_id} 完成] params={resource_metrics['params_total']:,} | "
             f"val_{val_metrics['primary_top30_method']}_top30={val_metrics['primary_top30']:.4f} | "
             f"val_gene_r={r2['mean_gene_pearson']:.4f} val_cell_r={r2['mean_cell_pearson']:.4f} "
-            f"val_mae={r2['mae']:.4f} | S1={s1_wall_sec:.1f}s S2={s2_wall_sec:.1f}s"
+            f"val_mae={r2['mae']:.4f} | S1={s1_t_str} S2={s2_wall_sec:.1f}s"
         )
         return {
             "run_id": run_id,

@@ -345,6 +345,9 @@ class TestDimAblationCore(unittest.TestCase):
             # 未做测试的运行 test_top30 必须为空，绝不混入 val 值
             untested = df.loc[df["run_id"] == "d16_h256_r16_seed0"].iloc[0]
             self.assertTrue(pd.isna(untested["test_top30"]))
+            # 复用 Stage 1 的运行 stage1_wall_time 必须为空，绝不按 0 秒拉低全流程 Stage 1 均值
+            reused_row = df.loc[df["run_id"] == "d16_h128_r16_seed0"].iloc[0]
+            self.assertTrue(pd.isna(reused_row["stage1_wall_time"]))
             self.assertTrue((root / "report.md").is_file())
 
 

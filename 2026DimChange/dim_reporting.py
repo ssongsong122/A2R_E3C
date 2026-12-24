@@ -137,9 +137,10 @@ def collect_run_summary_rows(output_root: Path) -> tuple[pd.DataFrame, list[dict
             "test_mean_cell_pearson": test_r2.get("mean_cell_pearson"),
             "test_mae": test_r2.get("mae"),
             "test_mse": test_r2.get("mse"),
-            # 资源统计
+            # 资源统计（严格区分真实 Stage 1 耗时与复用来源耗时，绝不把复用记为 0 秒加速）
             "wall_time": res.get("total_run_wall_time_seconds"),
-            "stage1_wall_time": res.get("stage1_wall_time_seconds"),
+            "stage1_wall_time": (None if res.get("stage1_reused") else res.get("stage1_wall_time_seconds")),
+            "stage1_origin_wall_time": res.get("stage1_origin_wall_time_seconds"),
             "stage2_wall_time": res.get("stage2_wall_time_seconds"),
             "epoch_time": res.get("stage2_epoch_time_seconds"),
             "stage1_epoch_time": res.get("stage1_epoch_time_seconds"),
@@ -182,12 +183,24 @@ def _plot_curve_panel(ax, sub_df: pd.DataFrame, x_col: str, y_col: str, baseline
         ns.append(st["n"])
 
     pos = np.arange(len(xs))
-    has_err = any(np.isfinite(s) for s in stds)
-    if has_err:
-        yerr = [s if np.isfinite(s) else 0.0 for s in stds]
-        ax.errorbar(pos, means, yerr=yerr, marker="o", linewidth=2.0, capsize=4, color="#2B6CB0", label="Mean ± SD")
-    else:
-        ax.plot(pos, means, marker="o", linewidth=2.0, color="#2B6CB0", label="Single-seed (exploratory)")
+    # 先画连接折线，再严格区分多 seed（画误差棒）与单 seed（空心点，绝不画 yerr=0）
+    ax.plot(pos, means, linestyle="-", linewidth=1.8, color="#2B6CB0", alpha=0.8)
+    multi_idx = [i for i, s in enumerate(stds) if np.isfinite(s)]
+    single_idx = [i for i, (m, s) in enumerate(zip(means, stds)) if np.isfinite(m) and not np.isfinite(s)]
+    if multi_idx:
+        ax.errorbar(
+            [pos[i] for i in multi_idx],
+            [means[i] for i in multi_idx],
+            yerr=[stds[i] for i in multi_idx],
+            fmt="o", markersize=6.5, capsize=4, color="#2B6CB0", label="Mean ± SD (n≥2)",
+        )
+    if single_idx:
+        ax.scatter(
+            [pos[i] for i in single_idx],
+            [means[i] for i in single_idx],
+            facecolors="white", edgecolors="#2B6CB0", linewidths=1.8, s=48, zorder=4,
+            label="Single-seed (exploratory, no SD)",
+        )
 
     if baseline_x in xs:
         b_idx = xs.index(baseline_x)
@@ -296,10 +309,14 @@ def generate_figures(
     axes[0].set_title("A. Total Parameters", fontsize=10, fontweight="bold")
     axes[0].grid(axis="y", alpha=0.25, linestyle="--")
 
-    s1_t = agg_cfg["s1_time"].fillna(0.0).to_numpy(dtype=np.float64)
+    s1_t = agg_cfg["s1_time"].to_numpy(dtype=np.float64)
     s2_t = agg_cfg["s2_time"].fillna(0.0).to_numpy(dtype=np.float64)
-    axes[1].bar(x, s1_t, label="Stage 1 (0 if reused)", color="#F58518", alpha=0.9)
-    axes[1].bar(x, s2_t, bottom=s1_t, label="Stage 2", color="#54A24B", alpha=0.9)
+    s1_plot = np.where(np.isfinite(s1_t), s1_t, 0.0)
+    axes[1].bar(x, s1_plot, label="Stage 1 (full train only)", color="#F58518", alpha=0.9)
+    axes[1].bar(x, s2_t, bottom=s1_plot, label="Stage 2", color="#54A24B", alpha=0.9)
+    for i, (v1, v2) in enumerate(zip(s1_t, s2_t)):
+        if not np.isfinite(v1):
+            axes[1].text(i, v2, "S1 reused", ha="center", va="bottom", fontsize=6.5, color="#B7791F")
     axes[1].set_xticks(x)
     axes[1].set_xticklabels(cfg_labels, rotation=28, ha="right", fontsize=7.5)
     axes[1].set_ylabel("Wall Time (s)")
@@ -339,21 +356,35 @@ def generate_figures(
         if not matched:
             continue
         prim_m = matched[0]["val_metrics"].get("primary_top30_method", "exact_local_deletion")
-        strat_list = (matched[0]["val_metrics"].get("stratified_by_peak_freq_bin") or {}).get(prim_m) or []
-        if not strat_list:
+        # 跨同配置的全部完成种子对分层召回率求均值与标准差，不偏挑单个种子
+        bin_vals: dict[str, list[float]] = {}
+        bin_edges: dict[str, int] = {}
+        b_order: list[str] = []
+        for rec in matched:
+            s_list = (rec["val_metrics"].get("stratified_by_peak_freq_bin") or {}).get(prim_m) or []
+            for s in s_list:
+                bn = str(s["freq_bin"])
+                if bn not in bin_vals:
+                    bin_vals[bn] = []
+                    b_order.append(bn)
+                bin_edges[bn] = int(s["n_edges"])
+                if s.get("global_topk_recall_in_bin") is not None:
+                    bin_vals[bn].append(float(s["global_topk_recall_in_bin"]))
+        if not b_order:
             continue
         plotted_strat = True
-        b_names = [s["freq_bin"] for s in strat_list]
-        recalls = [s["global_topk_recall_in_bin"] if s["global_topk_recall_in_bin"] is not None else 0.0 for s in strat_list]
-        edge_cnts = [s["n_edges"] for s in strat_list]
-        bx = np.arange(len(b_names))
+        recalls = [float(np.mean(bin_vals[b])) if bin_vals[b] else 0.0 for b in b_order]
+        stds_b = [float(np.std(bin_vals[b], ddof=1)) if len(bin_vals[b]) > 1 else 0.0 for b in b_order]
+        has_sd = any(len(bin_vals[b]) > 1 for b in b_order)
+        edge_cnts = [bin_edges[b] for b in b_order]
+        bx = np.arange(len(b_order))
         w = 0.35
         offset = (ci - (len(target_cfgs) - 1) / 2.0) * w
-        lbl = f"d{dims[0]}_H{dims[1]}_r{dims[2]}"
-        axes[0].bar(bx + offset, recalls, width=w, label=lbl, alpha=0.88)
+        lbl = f"d{dims[0]}_H{dims[1]}_r{dims[2]} (n={len(matched)})"
+        axes[0].bar(bx + offset, recalls, yerr=(stds_b if has_sd else None), capsize=(3 if has_sd else 0), width=w, label=lbl, alpha=0.88)
         if ci == 0:
             axes[0].set_xticks(bx)
-            axes[0].set_xticklabels([f"{b}\n(E={e:,})" for b, e in zip(b_names, edge_cnts)], fontsize=7.5)
+            axes[0].set_xticklabels([f"{b}\n(E={e:,})" for b, e in zip(b_order, edge_cnts)], fontsize=7.5)
     if plotted_strat:
         axes[0].set_ylabel("Global Top-30 Recall in Freq Bin")
         axes[0].set_title("A. Peak Frequency Stratified Performance", fontsize=10, fontweight="bold")
